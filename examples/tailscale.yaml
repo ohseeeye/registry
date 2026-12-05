@@ -1,0 +1,86 @@
+# Example configuration for the Tailscale-only (tsnet) registry build.
+# All fields under tailscale are optional and can also be overridden via CLI flags.
+version: 1
+
+tailscale:
+  # Tailscale node hostname on your tailnet (default: registry).
+  hostname: registry
+
+  # Persistent tsnet state directory (default: <data>/tsnet).
+  # Persist this directory across restarts so the node keeps its tailnet identity
+  # and HTTPS certificates without re-registering.
+  state_dir: /data/tsnet
+
+  # Unattended registration using a Tailscale auth key file.
+  # Relative paths resolve beside this YAML file.
+  # Omit auth_key_file (and TS_AUTHKEY) for interactive startup: on first run,
+  # tsnet prints an authorization URL in the logs to approve the node in the
+  # Tailscale admin console.
+  auth_key_file: /run/secrets/ts-authkey
+
+  # Optional: custom coordination server (for example Headscale).
+  # control_url: https://headscale.example.com
+
+  # Optional: register as an ephemeral node.
+  ephemeral: false
+
+  # Serve HTTPS on :443 using Tailscale automatic certificates (default: true).
+  # Set tls: false to serve plain HTTP (default listen address becomes :80).
+  tls: true
+  listen: ":443"
+
+  # Tailscale ACL app capability name (default: ohseeeye.dev/cap/registry).
+  capability: ohseeeye.dev/cap/registry
+
+  # Opt-in fail-closed capability enforcement (default: false).
+  # When false, any peer reachable on the tailnet is allowed (WhoIs still runs).
+  # When true, every request must match a capability rule granted via Tailscale ACLs.
+  enforce_capabilities: true
+
+# Optional pull-through caches work identically to sqlite/ and mem/.
+upstreams:
+  - name: dockerhub
+    match: ["library/**"]
+    host: registry-1.docker.io
+
+# Example Tailscale ACL policy grants (when enforce_capabilities: true):
+#
+# {
+#   "grants": [
+#     {
+#       "src": ["group:eng"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "repos": ["team/**", "library/**"],
+#             "actions": ["pull", "push"]
+#           }
+#         ]
+#       }
+#     },
+#     {
+#       "src": ["group:ci"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "repos": ["library/**"],
+#             "role": "reader"
+#           }
+#         ]
+#       }
+#     },
+#     {
+#       "src": ["group:admins"],
+#       "dst": ["tag:registry"],
+#       "app": {
+#         "ohseeeye.dev/cap/registry": [
+#           {
+#             "role": "admin"
+#           }
+#         ]
+#       }
+#     }
+#   ]
+# }

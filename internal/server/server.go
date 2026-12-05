@@ -14,6 +14,11 @@ import (
 	"github.com/ohseeeye/oci/ociserver"
 )
 
+// Options configures optional HTTP server behavior.
+type Options struct {
+	AuthMiddleware func(http.Handler) http.Handler
+}
+
 func ValidateTimeout(timeout time.Duration) error {
 	if timeout <= 0 {
 		return errors.New("shutdown-timeout must be positive")
@@ -21,15 +26,28 @@ func ValidateTimeout(timeout time.Duration) error {
 	return nil
 }
 
+func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
+	cfg := &ociserver.ServerConfig{Logger: slog.Default()}
+	if opts != nil {
+		cfg.AuthMiddleware = opts.AuthMiddleware
+	}
+	return ociserver.New(backend, cfg)
+}
+
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil
 // result means all active requests have finished and storage can be closed.
 // On a shutdown timeout it closes connections and returns an error; callers
 // should exit the process without closing storage still in use by handlers.
 func Run(ctx context.Context, addr string, backend oci.Registry, timeout time.Duration) error {
+	return RunWithOptions(ctx, addr, backend, timeout, nil)
+}
+
+// RunWithOptions behaves like Run while applying optional server configuration.
+func RunWithOptions(ctx context.Context, addr string, backend oci.Registry, timeout time.Duration, opts *Options) error {
 	if err := ValidateTimeout(timeout); err != nil {
 		return err
 	}
-	handler, err := ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
+	handler, err := newHandler(backend, opts)
 	if err != nil {
 		return err
 	}
@@ -38,6 +56,25 @@ func Run(ctx context.Context, addr string, backend oci.Registry, timeout time.Du
 		return fmt.Errorf("listen: %w", err)
 	}
 	slog.Info("registry listening", "address", listener.Addr().String())
+	return serve(ctx, listener, handler, timeout)
+}
+
+// Serve serves the OCI API on an existing listener until ctx is canceled or
+// the listener fails. It uses the same graceful draining lifecycle as Run.
+func Serve(ctx context.Context, listener net.Listener, backend oci.Registry, timeout time.Duration, opts *Options) error {
+	if err := ValidateTimeout(timeout); err != nil {
+		return err
+	}
+	if listener == nil {
+		return errors.New("listener must not be nil")
+	}
+	handler, err := newHandler(backend, opts)
+	if err != nil {
+		return err
+	}
+	if addr := listener.Addr(); addr != nil {
+		slog.Info("registry listening", "address", addr.String())
+	}
 	return serve(ctx, listener, handler, timeout)
 }
 
