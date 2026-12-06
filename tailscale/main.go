@@ -146,7 +146,7 @@ func run() error {
 	}
 
 	if err := server.Serve(ctx, listener, registry, flags.shutdownTimeout, &server.Options{
-		AuthMiddleware: auth.Middleware,
+		Authorizer: auth,
 	}); err != nil {
 		// main exits on failure. Do not close SQLite pools underneath handlers
 		// still unwinding after a forced shutdown.

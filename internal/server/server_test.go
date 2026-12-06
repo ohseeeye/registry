@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociserver"
 )
 
 func TestGracefulShutdownDrainsRequests(t *testing.T) {
@@ -203,26 +205,30 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
-func TestServeAppliesAuthMiddleware(t *testing.T) {
+type authorizerFunc func(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler)
+
+func (f authorizerFunc) Authorize(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler) {
+	f(w, r, repo, reference, next)
+}
+
+func TestServeAppliesAuthorizer(t *testing.T) {
 	listener := newPipeListener()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	authCalled := make(chan struct{}, 1)
 	opts := &Options{
-		AuthMiddleware: func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				select {
-				case authCalled <- struct{}{}:
-				default:
-				}
-				if r.Header.Get("X-Allow") != "yes" {
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-				next.ServeHTTP(w, r)
-			})
-		},
+		Authorizer: authorizerFunc(func(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
+			select {
+			case authCalled <- struct{}{}:
+			default:
+			}
+			if r.Header.Get("X-Allow") != "yes" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		}),
 	}
 
 	done := make(chan error, 1)
@@ -261,7 +267,7 @@ func TestServeAppliesAuthMiddleware(t *testing.T) {
 	select {
 	case <-authCalled:
 	default:
-		t.Fatal("auth middleware was not invoked")
+		t.Fatal("authorizer was not invoked")
 	}
 
 	cancel()
@@ -275,21 +281,32 @@ func TestServeAppliesAuthMiddleware(t *testing.T) {
 	}
 }
 
-func TestNewHandlerWithAuthMiddleware(t *testing.T) {
-	h, err := newHandler(ocimem.New(), &Options{
-		AuthMiddleware: func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("X-Auth-Checked", "true")
-				next.ServeHTTP(w, r)
-			})
-		},
+func TestNewHandlerWithAuthorizer(t *testing.T) {
+	backend := ocimem.New()
+	auth := authorizerFunc(func(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler) {
+		w.Header().Set("X-Auth-Checked", "true")
+		w.Header().Set("X-Auth-Repo", repo)
+		w.Header().Set("X-Auth-Ref", reference)
+		next.ServeHTTP(w, r)
 	})
+	wrapped := WithAuthorizer(backend, auth)
+	if _, ok := wrapped.(ociserver.Authorizer); !ok {
+		t.Fatal("WithAuthorizer result must implement ociserver.Authorizer")
+	}
+	if _, ok := wrapped.(oci.TagHistory); !ok {
+		t.Fatal("WithAuthorizer must preserve oci.TagHistory")
+	}
+	if _, ok := WithAuthorizer(&oci.Funcs{}, auth).(oci.TagHistory); ok {
+		t.Fatal("WithAuthorizer must not synthesize oci.TagHistory on backends without it")
+	}
+
+	h, err := newHandler(backend, &Options{Authorizer: auth})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
-	if rec.Code != http.StatusOK || rec.Header().Get("X-Auth-Checked") != "true" {
-		t.Fatalf("unexpected response: code=%d header=%q", rec.Code, rec.Header().Get("X-Auth-Checked"))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/team/app/manifests/latest", nil))
+	if rec.Header().Get("X-Auth-Checked") != "true" || rec.Header().Get("X-Auth-Repo") != "team/app" || rec.Header().Get("X-Auth-Ref") != "latest" {
+		t.Fatalf("unexpected headers: checked=%q repo=%q ref=%q", rec.Header().Get("X-Auth-Checked"), rec.Header().Get("X-Auth-Repo"), rec.Header().Get("X-Auth-Ref"))
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/config"
+	"github.com/ohseeeye/registry/internal/server"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
@@ -614,9 +615,8 @@ func TestOCIServerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := ociserver.New(ocimem.New(), &ociserver.ServerConfig{
-		Logger:         testLogger(),
-		AuthMiddleware: auth.Middleware,
+	srv, err := ociserver.New(server.WithAuthorizer(ocimem.New(), auth), &ociserver.ServerConfig{
+		Logger: testLogger(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -700,7 +700,7 @@ func TestOCIServerIntegration(t *testing.T) {
 		t.Fatalf("put manifest status = %d; want 201 (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	// Reader can pull the manifest, blob, and tags list
+	// Reader can pull the manifest, blob, tags list, tag history, and catalog
 	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/team/app/manifests/v1", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("reader get manifest status = %d; want 200", rec.Code)
 	}
@@ -710,6 +710,13 @@ func TestOCIServerIntegration(t *testing.T) {
 	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/team/app/tags/list", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("reader get tags status = %d; want 200", rec.Code)
 	}
+	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/team/app/_oci/tag-history/v1", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("reader get tag history status = %d; want 200", rec.Code)
+	}
+	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/_catalog", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("reader get catalog status = %d; want 200", rec.Code)
+	}
+	assertDeniedResponse(t, doReq("100.64.0.4:1000", http.MethodGet, "/v2/_catalog", nil, ""))
 
 	// Writer can cross-repo mount from team/app to team/copy (has pull+push on team/**)
 	rec = doReq("100.64.0.2:1000", http.MethodPost, "/v2/team/copy/blobs/uploads/?mount="+configDigest+"&from=team/app", nil, "")

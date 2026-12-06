@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociref"
 	"github.com/ohseeeye/registry/internal/config"
 	"tailscale.com/client/local"
@@ -198,13 +199,16 @@ func (r parsedRule) allows(check accessCheck) bool {
 }
 
 // Authorizer authenticates Tailscale peers via WhoIs and optionally enforces
-// Tailscale ACL app capability grants on OCI /v2 requests.
+// Tailscale ACL app capability grants on OCI /v2 requests. It implements
+// ociserver.Authorizer.
 type Authorizer struct {
 	client              WhoIsClient
 	capKey              tailcfg.PeerCapability
 	enforceCapabilities bool
 	logger              *slog.Logger
 }
+
+var _ ociserver.Authorizer = (*Authorizer)(nil)
 
 // NewAuthorizer constructs a Tailscale WhoIs authorizer. If capKey is empty, it
 // defaults to config.DefaultTailscaleCapability.
@@ -229,43 +233,49 @@ func NewAuthorizer(client WhoIsClient, capKey string, enforceCapabilities bool, 
 	}, nil
 }
 
-// Middleware authenticates incoming requests via Tailscale WhoIs, attaches
-// PeerIdentity to the request context, and enforces capability grants when
-// configured.
+// Authorize implements ociserver.Authorizer, authenticating incoming requests
+// via Tailscale WhoIs, attaching PeerIdentity to the request context, and
+// enforcing capability grants when configured.
+func (a *Authorizer) Authorize(w http.ResponseWriter, r *http.Request, repo, _ string, next http.Handler) {
+	who, err := a.client.WhoIs(r.Context(), r.RemoteAddr)
+	if err != nil || who == nil {
+		a.logger.WarnContext(r.Context(), "tailscale whois failed", "remote_addr", r.RemoteAddr, "error", err)
+		writeDenied(w)
+		return
+	}
+
+	peer := peerIdentityFromWhoIs(who)
+	r = r.WithContext(WithPeerIdentity(r.Context(), peer))
+
+	if !a.enforceCapabilities {
+		next.ServeHTTP(w, r)
+		return
+	}
+
+	checks, ok := parseOCIRequest(r, repo)
+	if !ok {
+		a.logger.WarnContext(r.Context(), "tailscale request denied: unrecognized OCI endpoint",
+			"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path)
+		writeDenied(w)
+		return
+	}
+
+	rules := a.parseRules(r.Context(), peer, who.CapMap[a.capKey])
+	if !rulesPermitAll(rules, checks) {
+		a.logger.WarnContext(r.Context(), "tailscale request denied: insufficient capability",
+			"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path, "capability", string(a.capKey))
+		writeDenied(w)
+		return
+	}
+
+	next.ServeHTTP(w, r)
+}
+
+// Middleware wraps an http.Handler with Tailscale WhoIs authentication and
+// optional capability enforcement.
 func (a *Authorizer) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		who, err := a.client.WhoIs(r.Context(), r.RemoteAddr)
-		if err != nil || who == nil {
-			a.logger.WarnContext(r.Context(), "tailscale whois failed", "remote_addr", r.RemoteAddr, "error", err)
-			writeDenied(w)
-			return
-		}
-
-		peer := peerIdentityFromWhoIs(who)
-		r = r.WithContext(WithPeerIdentity(r.Context(), peer))
-
-		if !a.enforceCapabilities {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		checks, ok := parseOCIRequest(r)
-		if !ok {
-			a.logger.WarnContext(r.Context(), "tailscale request denied: unrecognized OCI endpoint",
-				"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path)
-			writeDenied(w)
-			return
-		}
-
-		rules := a.parseRules(r.Context(), peer, who.CapMap[a.capKey])
-		if !rulesPermitAll(rules, checks) {
-			a.logger.WarnContext(r.Context(), "tailscale request denied: insufficient capability",
-				"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path, "capability", string(a.capKey))
-			writeDenied(w)
-			return
-		}
-
-		next.ServeHTTP(w, r)
+		a.Authorize(w, r, "", "", next)
 	})
 }
 
@@ -305,16 +315,16 @@ func rulesPermitAll(rules []parsedRule, checks []accessCheck) bool {
 	return true
 }
 
-func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
+func parseOCIRequest(r *http.Request, routedRepo string) ([]accessCheck, bool) {
 	path := r.URL.Path
 	if path == "/v2/" {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if routedRepo == "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			return []accessCheck{{action: actionDiscover}}, true
 		}
 		return nil, false
 	}
 	if path == "/v2/_catalog" {
-		if r.Method == http.MethodGet {
+		if routedRepo == "" && r.Method == http.MethodGet {
 			return []accessCheck{{action: actionCatalog}}, true
 		}
 		return nil, false
@@ -324,9 +334,55 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 		return nil, false
 	}
 
-	// Start upload or cross-repo blob mount: POST /v2/<repo>/blobs/uploads/
+	if routedRepo != "" {
+		if !ociref.IsValidRepository(routedRepo) {
+			return nil, false
+		}
+		suffix, ok := strings.CutPrefix(rest, routedRepo+"/")
+		if !ok {
+			return nil, false
+		}
+		return parseRepoOperation(r, routedRepo, suffix)
+	}
+
+	// Fallback when invoked as standalone HTTP middleware without ociserver
+	// path parameters: infer the repository and operation suffix from the path.
 	if repo, ok := strings.CutSuffix(rest, "/blobs/uploads/"); ok {
-		if !ociref.IsValidRepository(repo) || r.Method != http.MethodPost {
+		if !ociref.IsValidRepository(repo) {
+			return nil, false
+		}
+		return parseRepoOperation(r, repo, "blobs/uploads/")
+	}
+	parts := strings.Split(rest, "/")
+	n := len(parts)
+	switch {
+	case n >= 4 && parts[n-3] == "blobs" && parts[n-2] == "uploads" && parts[n-1] != "":
+		repo := strings.Join(parts[:n-3], "/")
+		if !ociref.IsValidRepository(repo) {
+			return nil, false
+		}
+		return parseRepoOperation(r, repo, "blobs/uploads/"+parts[n-1])
+	case n >= 4 && parts[n-3] == "_oci" && parts[n-2] == "tag-history" && parts[n-1] != "":
+		repo := strings.Join(parts[:n-3], "/")
+		if !ociref.IsValidRepository(repo) {
+			return nil, false
+		}
+		return parseRepoOperation(r, repo, "_oci/tag-history/"+parts[n-1])
+	case n >= 3 && (parts[n-2] == "tags" || parts[n-2] == "manifests" || parts[n-2] == "blobs" || parts[n-2] == "referrers") && parts[n-1] != "":
+		repo := strings.Join(parts[:n-2], "/")
+		if !ociref.IsValidRepository(repo) {
+			return nil, false
+		}
+		return parseRepoOperation(r, repo, parts[n-2]+"/"+parts[n-1])
+	default:
+		return nil, false
+	}
+}
+
+func parseRepoOperation(r *http.Request, repo, suffix string) ([]accessCheck, bool) {
+	// Start upload or cross-repo blob mount: POST /v2/<repo>/blobs/uploads/
+	if suffix == "blobs/uploads/" {
+		if r.Method != http.MethodPost {
 			return nil, false
 		}
 		checks := []accessCheck{{action: actionPush, repo: repo}}
@@ -340,15 +396,8 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 		return checks, true
 	}
 
-	parts := strings.Split(rest, "/")
-	n := len(parts)
-
 	// Upload session operations: /v2/<repo>/blobs/uploads/<session>
-	if n >= 4 && parts[n-3] == "blobs" && parts[n-2] == "uploads" && parts[n-1] != "" {
-		repo := strings.Join(parts[:n-3], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if session, ok := strings.CutPrefix(suffix, "blobs/uploads/"); ok && session != "" && !strings.Contains(session, "/") {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodPatch, http.MethodPut, http.MethodDelete:
 			return []accessCheck{{action: actionPush, repo: repo}}, true
@@ -358,11 +407,7 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 	}
 
 	// Tag history extension: /v2/<repo>/_oci/tag-history/<tag>
-	if n >= 4 && parts[n-3] == "_oci" && parts[n-2] == "tag-history" && parts[n-1] != "" {
-		repo := strings.Join(parts[:n-3], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if tag, ok := strings.CutPrefix(suffix, "_oci/tag-history/"); ok && tag != "" && !strings.Contains(tag, "/") {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			return []accessCheck{{action: actionPull, repo: repo}}, true
@@ -372,11 +417,7 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 	}
 
 	// Tags list: /v2/<repo>/tags/list
-	if n >= 3 && parts[n-2] == "tags" && parts[n-1] == "list" {
-		repo := strings.Join(parts[:n-2], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if suffix == "tags/list" {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			return []accessCheck{{action: actionPull, repo: repo}}, true
@@ -386,11 +427,7 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 	}
 
 	// Manifests: /v2/<repo>/manifests/<ref>
-	if n >= 3 && parts[n-2] == "manifests" && parts[n-1] != "" {
-		repo := strings.Join(parts[:n-2], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if ref, ok := strings.CutPrefix(suffix, "manifests/"); ok && ref != "" && !strings.Contains(ref, "/") {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			return []accessCheck{{action: actionPull, repo: repo}}, true
@@ -404,11 +441,7 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 	}
 
 	// Blobs: /v2/<repo>/blobs/<digest>
-	if n >= 3 && parts[n-2] == "blobs" && parts[n-1] != "" && parts[n-1] != "uploads" {
-		repo := strings.Join(parts[:n-2], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if digest, ok := strings.CutPrefix(suffix, "blobs/"); ok && digest != "" && digest != "uploads" && !strings.Contains(digest, "/") {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			return []accessCheck{{action: actionPull, repo: repo}}, true
@@ -420,11 +453,7 @@ func parseOCIRequest(r *http.Request) ([]accessCheck, bool) {
 	}
 
 	// Referrers: /v2/<repo>/referrers/<digest>
-	if n >= 3 && parts[n-2] == "referrers" && parts[n-1] != "" {
-		repo := strings.Join(parts[:n-2], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
+	if digest, ok := strings.CutPrefix(suffix, "referrers/"); ok && digest != "" && !strings.Contains(digest, "/") {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
 			return []accessCheck{{action: actionPull, repo: repo}}, true
