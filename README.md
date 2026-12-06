@@ -149,9 +149,8 @@ docker run --rm --name registry --stop-timeout 35 \
 ```
 
 Images include system CA certificates and writable `/tmp` space for the cache's
-temporary blob downloads. The cache implementation is `ocimiddleware.Cache`.
-Its merge revision `b9b865f9ccf1` is pinned as a Go pseudo-version because the
-newest published core tag, `v0.0.8`, does not contain it. SQLite uses `v0.0.3`.
+temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
+`github.com/ohseeeye/oci` (`v0.2.2`, with `ocisqlite` `v0.2.0`).
 
 ## Optional HTTP Basic authentication
 

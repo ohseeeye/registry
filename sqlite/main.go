@@ -41,7 +41,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	authMW, err := cfg.AuthMiddleware()
+	authorizer, err := cfg.Authorizer()
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := server.RunWithOptions(ctx, *addr, registry, *timeout, &server.Options{AuthMiddleware: authMW}); err != nil {
+	if err := server.RunWithOptions(ctx, *addr, registry, *timeout, &server.Options{Authorizer: authorizer}); err != nil {
 		// main exits on failure. In particular, do not close the SQLite pool
 		// underneath handlers still unwinding after a forced shutdown.
 		return err

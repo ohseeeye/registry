@@ -12,17 +12,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func TestAuthMiddlewareDisabledWhenOmitted(t *testing.T) {
+func TestAuthorizerDisabledWhenOmitted(t *testing.T) {
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mw, err := cfg.AuthMiddleware()
+	authorizer, err := cfg.Authorizer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mw != nil {
-		t.Fatal("expected nil middleware when auth is omitted")
+	if authorizer != nil {
+		t.Fatal("expected nil authorizer when auth is omitted")
 	}
 }
 
@@ -62,21 +62,24 @@ auth:
 		t.Fatalf("htpasswd_file = %q; want %q", cfg.Auth.Basic.HtpasswdFile, htpasswdPath)
 	}
 
-	mw, err := cfg.AuthMiddleware()
+	authorizer, err := cfg.Authorizer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mw == nil {
-		t.Fatal("expected non-nil auth middleware")
+	if authorizer == nil {
+		t.Fatal("expected non-nil authorizer")
 	}
 
-	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFromContext(r.Context())
 		if !ok {
 			t.Error("missing principal")
 		}
 		_, _ = w.Write([]byte(p.Username))
-	}))
+	})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorizer.Authorize(w, r, "", "", next)
+	})
 
 	// Unauthenticated request fails with custom realm.
 	rec := httptest.NewRecorder()
@@ -135,7 +138,7 @@ func TestAuthConfigValidationErrors(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewareFailureModes(t *testing.T) {
+func TestAuthorizerFailureModes(t *testing.T) {
 	validHash, err := auth.HashBcrypt("secret", bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +160,7 @@ auth:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cfg.AuthMiddleware(); err == nil {
+		if _, err := cfg.Authorizer(); err == nil {
 			t.Fatal("accepted duplicate user across htpasswd_file and inline users")
 		}
 	})
@@ -171,7 +174,7 @@ auth:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cfg.AuthMiddleware(); err == nil {
+		if _, err := cfg.Authorizer(); err == nil {
 			t.Fatal("accepted htpasswd file with zero users")
 		}
 	})
@@ -184,7 +187,7 @@ auth:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cfg.AuthMiddleware(); err == nil {
+		if _, err := cfg.Authorizer(); err == nil {
 			t.Fatal("accepted missing htpasswd file")
 		}
 	})

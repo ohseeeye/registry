@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/auth"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -153,7 +155,7 @@ func TestServeRejectsInvalidTimeout(t *testing.T) {
 	}
 }
 
-func TestHandlerAuthMiddleware(t *testing.T) {
+func TestHandlerAuthorizer(t *testing.T) {
 	hash, err := auth.HashBcrypt("s3cr3t", bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +167,19 @@ func TestHandlerAuthMiddleware(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler, err := newHandler(ocimem.New(), &Options{AuthMiddleware: authenticator.Middleware})
+	backend := ocimem.New()
+	wrapped := WithAuthorizer(backend, authenticator)
+	if _, ok := wrapped.(ociserver.Authorizer); !ok {
+		t.Fatal("WithAuthorizer result must implement ociserver.Authorizer")
+	}
+	if _, ok := wrapped.(oci.TagHistory); !ok {
+		t.Fatal("WithAuthorizer must preserve oci.TagHistory")
+	}
+	if _, ok := WithAuthorizer(&oci.Funcs{}, authenticator).(oci.TagHistory); ok {
+		t.Fatal("WithAuthorizer must not synthesize oci.TagHistory on backends without it")
+	}
+
+	handler, err := newHandler(backend, &Options{Authorizer: authenticator})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,24 +197,28 @@ func TestHandlerAuthMiddleware(t *testing.T) {
 		t.Fatalf("Docker-Distribution-Api-Version = %q", got)
 	}
 
-	// Authenticated /v2/ succeeds.
-	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
-	req.SetBasicAuth("alice", "s3cr3t")
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v2/ with auth: got %d; want 200", rec.Code)
+	// Authenticated /v2/ and /v2/_catalog succeed.
+	for _, target := range []string{"/v2/", "/v2/_catalog"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.SetBasicAuth("alice", "s3cr3t")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with auth: got %d; want 200", target, rec.Code)
+		}
 	}
 
-	// Unauthenticated OCI route is rejected.
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/app/tags/list", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("GET /v2/app/tags/list without auth: got %d; want 401", rec.Code)
+	// Unauthenticated OCI routes (including /v2/_catalog and tag history) are rejected.
+	for _, target := range []string{"/v2/_catalog", "/v2/app/tags/list", "/v2/app/_oci/tag-history/latest"} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s without auth: got %d; want 401", target, rec.Code)
+		}
 	}
 
 	// Authenticated OCI route passes through to the registry handler.
-	req = httptest.NewRequest(http.MethodGet, "/v2/app/tags/list", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v2/app/tags/list", nil)
 	req.SetBasicAuth("alice", "s3cr3t")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -216,6 +234,6 @@ func TestHandlerAuthMiddleware(t *testing.T) {
 	rec = httptest.NewRecorder()
 	openHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v2/ without auth middleware: got %d; want 200", rec.Code)
+		t.Fatalf("GET /v2/ without authorizer: got %d; want 200", rec.Code)
 	}
 }

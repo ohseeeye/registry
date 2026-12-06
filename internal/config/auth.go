@@ -3,8 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/http"
 
+	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/auth"
 )
 
@@ -35,9 +35,9 @@ func validateAuth(cfg *AuthConfig) error {
 	return nil
 }
 
-// AuthMiddleware builds the configured HTTP authentication middleware, or
-// returns (nil, nil) when authentication is not configured.
-func (cfg Config) AuthMiddleware() (func(http.Handler) http.Handler, error) {
+// Authorizer builds the configured OCI HTTP authorizer, or returns (nil, nil)
+// when authentication is not configured.
+func (cfg Config) Authorizer() (ociserver.Authorizer, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -62,5 +62,5 @@ func (cfg Config) AuthMiddleware() (func(http.Handler) http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("auth.basic: %w", err)
 	}
-	return authenticator.Middleware, nil
+	return authenticator, nil
 }

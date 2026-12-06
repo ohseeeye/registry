@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/ohseeeye/oci/ociserver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -69,11 +70,15 @@ func ValidateRealm(realm string) error {
 }
 
 // BasicAuthenticator verifies HTTP Basic credentials against a static user set.
+// It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
-	realm string
-	users map[string]Verifier
-	dummy Verifier
+	realm     string
+	challenge string
+	users     map[string]Verifier
+	dummy     Verifier
 }
+
+var _ ociserver.Authorizer = (*BasicAuthenticator)(nil)
 
 // NewBasicAuthenticator validates realm and users and precomputes a dummy hash
 // used when verifying unknown usernames.
@@ -110,34 +115,39 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 		return nil, fmt.Errorf("parse dummy verifier: %w", err)
 	}
 	return &BasicAuthenticator{
-		realm: realm,
-		users: verifiers,
-		dummy: dummy,
+		realm:     realm,
+		challenge: fmt.Sprintf(`Basic realm="%s"`, realm),
+		users:     verifiers,
+		dummy:     dummy,
 	}, nil
 }
 
-// Middleware enforces HTTP Basic authentication on requests, attaching the
-// authenticated Principal to the request context on success.
+// Authorize implements ociserver.Authorizer, verifying HTTP Basic credentials
+// and attaching the authenticated Principal to the request context on success.
+func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
+	username, password, ok := r.BasicAuth()
+	if !ok {
+		writeUnauthorized(w, a.challenge)
+		return
+	}
+	verifier, exists := a.users[username]
+	if !exists {
+		_ = a.dummy.Verify(password)
+		writeUnauthorized(w, a.challenge)
+		return
+	}
+	if !verifier.Verify(password) {
+		writeUnauthorized(w, a.challenge)
+		return
+	}
+	ctx := WithPrincipal(r.Context(), Principal{Username: username})
+	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// Middleware wraps an http.Handler with HTTP Basic authentication.
 func (a *BasicAuthenticator) Middleware(next http.Handler) http.Handler {
-	challenge := fmt.Sprintf(`Basic realm="%s"`, a.realm)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		username, password, ok := r.BasicAuth()
-		if !ok {
-			writeUnauthorized(w, challenge)
-			return
-		}
-		verifier, exists := a.users[username]
-		if !exists {
-			_ = a.dummy.Verify(password)
-			writeUnauthorized(w, challenge)
-			return
-		}
-		if !verifier.Verify(password) {
-			writeUnauthorized(w, challenge)
-			return
-		}
-		ctx := WithPrincipal(r.Context(), Principal{Username: username})
-		next.ServeHTTP(w, r.WithContext(ctx))
+		a.Authorize(w, r, "", "", next)
 	})
 }
 

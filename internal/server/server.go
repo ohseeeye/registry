@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,7 +17,75 @@ import (
 
 // Options configures optional HTTP server behavior.
 type Options struct {
-	AuthMiddleware func(http.Handler) http.Handler
+	// Authorizer, when non-nil, supplies HTTP authentication and authorization
+	// for built-in /v2 OCI routes via ociserver.Authorizer.
+	Authorizer ociserver.Authorizer
+}
+
+type authorizedRegistry struct {
+	oci.Registry
+	ociserver.Authorizer
+}
+
+type authorizedHistoryRegistry struct {
+	authorizedRegistry
+	history oci.TagHistory
+}
+
+func (r authorizedHistoryRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
+	return r.history.TagHistory(ctx, repo, tag, params)
+}
+
+type authorizedRedirectRegistry struct {
+	authorizedRegistry
+	redirecter ociserver.Redirecter
+}
+
+func (r authorizedRedirectRegistry) Redirect(req *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	return r.redirecter.Redirect(req, desc, repo)
+}
+
+type authorizedFullRegistry struct {
+	authorizedRegistry
+	history    oci.TagHistory
+	redirecter ociserver.Redirecter
+}
+
+func (r authorizedFullRegistry) TagHistory(ctx context.Context, repo, tag string, params *oci.TagHistoryParameters) iter.Seq2[oci.Descriptor, error] {
+	return r.history.TagHistory(ctx, repo, tag, params)
+}
+
+func (r authorizedFullRegistry) Redirect(req *http.Request, desc oci.Descriptor, repo string) (bool, string, error) {
+	return r.redirecter.Redirect(req, desc, repo)
+}
+
+var (
+	_ ociserver.Authorizer = authorizedRegistry{}
+	_ oci.TagHistory       = authorizedHistoryRegistry{}
+	_ ociserver.Redirecter = authorizedRedirectRegistry{}
+	_ oci.TagHistory       = authorizedFullRegistry{}
+	_ ociserver.Redirecter = authorizedFullRegistry{}
+)
+
+// WithAuthorizer wraps backend to implement ociserver.Authorizer while
+// preserving optional capabilities detected by ociserver.New.
+func WithAuthorizer(backend oci.Registry, auth ociserver.Authorizer) oci.Registry {
+	if auth == nil {
+		return backend
+	}
+	base := authorizedRegistry{Registry: backend, Authorizer: auth}
+	history, hasHistory := backend.(oci.TagHistory)
+	redirecter, hasRedirecter := backend.(ociserver.Redirecter)
+	switch {
+	case hasHistory && hasRedirecter:
+		return authorizedFullRegistry{authorizedRegistry: base, history: history, redirecter: redirecter}
+	case hasHistory:
+		return authorizedHistoryRegistry{authorizedRegistry: base, history: history}
+	case hasRedirecter:
+		return authorizedRedirectRegistry{authorizedRegistry: base, redirecter: redirecter}
+	default:
+		return base
+	}
 }
 
 func ValidateTimeout(timeout time.Duration) error {
@@ -27,11 +96,10 @@ func ValidateTimeout(timeout time.Duration) error {
 }
 
 func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
-	cfg := &ociserver.ServerConfig{Logger: slog.Default()}
-	if opts != nil {
-		cfg.AuthMiddleware = opts.AuthMiddleware
+	if opts != nil && opts.Authorizer != nil {
+		backend = WithAuthorizer(backend, opts.Authorizer)
 	}
-	return ociserver.New(backend, cfg)
+	return ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
 }
 
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil

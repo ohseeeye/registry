@@ -38,7 +38,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	authMW, err := cfg.AuthMiddleware()
+	authorizer, err := cfg.Authorizer()
 	if err != nil {
 		return err
 	}
@@ -50,5 +50,5 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return server.RunWithOptions(ctx, *addr, registry, *timeout, &server.Options{AuthMiddleware: authMW})
+	return server.RunWithOptions(ctx, *addr, registry, *timeout, &server.Options{Authorizer: authorizer})
 }
