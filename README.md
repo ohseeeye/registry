@@ -169,9 +169,10 @@ Each rule supports:
   `["**"]`; an explicit empty array (`"repos": []`) matches no repositories.
 
 Cross-repo blob mounts (`POST /v2/<to>/blobs/uploads/?mount=...&from=<from>`)
-require `push` on `<to>` and `pull` on `<from>`. Multiple rules are OR'd; invalid
-or unrecognized rules are logged and ignored rather than granting access, and
-unrecognized `/v2` endpoints or methods fail closed with `403 DENIED`.
+require `push` on `<to>` and `pull` on `<from>`. `GET /v2/_catalog` requires
+`catalog` and filters the returned repositories to those the peer may `pull`.
+Multiple rules are OR'd; invalid or unrecognized rules are logged and ignored
+rather than granting access.
 
 ## Optional pull-through cache configuration
 
@@ -254,7 +255,7 @@ docker run --rm --name registry --stop-timeout 35 \
 
 Images include system CA certificates and writable `/tmp` space for the cache's
 temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
-`github.com/ohseeeye/oci` (`v0.2.2`, with `ocisqlite` `v0.2.0`).
+`github.com/ohseeeye/oci` (`v0.2.3`, with `ocisqlite` `v0.2.0`).
 
 ## Versions and image tags
 

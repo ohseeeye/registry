@@ -11,13 +11,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/config"
-	"github.com/ohseeeye/registry/internal/server"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
@@ -64,14 +66,17 @@ func assertDeniedResponse(t *testing.T, rec *httptest.ResponseRecorder) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d; want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("Docker-Distribution-Api-Version"); got != "registry/2.0" {
-		t.Fatalf("Docker-Distribution-Api-Version = %q; want registry/2.0", got)
-	}
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
 		t.Fatalf("Content-Type = %q; want application/json", got)
 	}
-	if got := rec.Body.String(); got != deniedErrorBody {
-		t.Fatalf("body = %q; want %q", got, deniedErrorBody)
+	var body struct {
+		Errors []ociserver.OCIError `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal error body %q: %v", rec.Body.String(), err)
+	}
+	if len(body.Errors) != 1 || body.Errors[0].Code != "DENIED" {
+		t.Fatalf("unexpected error payload: %+v", body.Errors)
 	}
 }
 
@@ -108,18 +113,24 @@ func TestAuthorizerOpenMode(t *testing.T) {
 
 		var gotPeer PeerIdentity
 		var hasPeer bool
-		h := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotPeer, hasPeer = PeerIdentityFromContext(r.Context())
-			w.WriteHeader(http.StatusOK)
-		}))
+		backend := &oci.Funcs{
+			ResolveTag_: func(ctx context.Context, repo, tag string) (oci.Descriptor, error) {
+				gotPeer, hasPeer = PeerIdentityFromContext(ctx)
+				return oci.Descriptor{}, oci.ErrManifestUnknown
+			},
+		}
+		srv, err := ociserver.New(auth.Wrap(backend), &ociserver.ServerConfig{Logger: testLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
 
-		req := httptest.NewRequest(http.MethodPut, "/v2/team/app/manifests/latest", nil)
+		req := httptest.NewRequest(http.MethodHead, "/v2/team/app/manifests/latest", nil)
 		req.RemoteAddr = "100.64.0.10:54321"
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		srv.ServeHTTP(rec, req)
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d; want 200", rec.Code)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d; want 404 (passed auth into backend)", rec.Code)
 		}
 		if gotRemote != "100.64.0.10:54321" {
 			t.Fatalf("WhoIs remoteAddr = %q; want 100.64.0.10:54321", gotRemote)
@@ -140,11 +151,12 @@ func TestAuthorizerOpenMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Fatal("next handler should not be called")
-		}))
+		srv, err := ociserver.New(auth.Wrap(ocimem.New()), &ociserver.ServerConfig{Logger: testLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
 		assertDeniedResponse(t, rec)
 	})
 
@@ -156,19 +168,20 @@ func TestAuthorizerOpenMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Fatal("next handler should not be called")
-		}))
+		srv, err := ociserver.New(auth.Wrap(ocimem.New()), &ociserver.ServerConfig{Logger: testLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
 		assertDeniedResponse(t, rec)
 	})
 }
 
-func TestAuthorizerEnforcedCapabilities(t *testing.T) {
+func TestAuthorizerCapabilityRules(t *testing.T) {
 	capKey := config.DefaultTailscaleCapability
 
-	runCheck := func(t *testing.T, who *apitype.WhoIsResponse, customCapKey, method, target string) int {
+	check := func(t *testing.T, who *apitype.WhoIsResponse, customCapKey string, repo string, access ocimiddleware.AccessKind) error {
 		t.Helper()
 		client := mockWhoIsClient{fn: func(context.Context, string) (*apitype.WhoIsResponse, error) {
 			return who, nil
@@ -177,418 +190,120 @@ func TestAuthorizerEnforcedCapabilities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
+		var ctx context.Context
+		auth.Authorize(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v2/_catalog", nil), "", "", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			ctx = r.Context()
 		}))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
-		if rec.Code == http.StatusForbidden {
-			assertDeniedResponse(t, rec)
+		if ctx == nil {
+			t.Fatal("Authorize did not invoke next")
 		}
-		return rec.Code
+		return auth.checkAccess(ctx, repo, access)
 	}
 
 	tests := []struct {
-		name   string
-		who    *apitype.WhoIsResponse
-		capKey string
-		method string
-		target string
-		want   int
+		name      string
+		who       *apitype.WhoIsResponse
+		capKey    string
+		repo      string
+		access    ocimiddleware.AccessKind
+		wantAllow bool
 	}{
-		{
-			name:   "no capabilities denies discovery",
-			who:    peerWhoIs("alice@example.com", "n1", ""),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "wrong capability key denies",
-			who:    peerWhoIs("alice@example.com", "n1", "other.example/cap/registry", `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "custom capability key allows",
-			who:    peerWhoIs("alice@example.com", "n1", "corp.example/cap/oci", `{"role":"reader"}`),
-			capKey: "corp.example/cap/oci",
-			method: http.MethodGet,
-			target: "/v2/library/alpine/manifests/latest",
-			want:   http.StatusOK,
-		},
-		// Reader role
-		{
-			name:   "reader allows discovery GET",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows discovery HEAD",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodHead,
-			target: "/v2/",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows catalog",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/_catalog",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows manifest GET",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows manifest HEAD",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodHead,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows blob GET",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/blobs/sha256:abc",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows tags list",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/tags/list",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows referrers",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/referrers/sha256:abc",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader allows tag history",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/_oci/tag-history/latest",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "reader denies upload status GET",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/blobs/uploads/sess-1",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "reader denies upload POST",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "reader denies manifest PUT",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodPut,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "reader denies manifest DELETE",
-			who:    peerWhoIs("reader@example.com", "n1", capKey, `{"role":"reader"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusForbidden,
-		},
-		// Writer role
-		{
-			name:   "writer allows upload POST",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer allows upload GET",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/blobs/uploads/sess-1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer allows upload PATCH",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodPatch,
-			target: "/v2/team/app/blobs/uploads/sess-1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer allows upload PUT",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodPut,
-			target: "/v2/team/app/blobs/uploads/sess-1?digest=sha256:abc",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer allows upload cancel DELETE",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/blobs/uploads/sess-1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer allows manifest PUT",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodPut,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "writer denies manifest DELETE",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "writer denies blob DELETE",
-			who:    peerWhoIs("writer@example.com", "n1", capKey, `{"role":"writer"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/blobs/sha256:abc",
-			want:   http.StatusForbidden,
-		},
-		// Admin role
-		{
-			name:   "admin allows manifest DELETE",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "admin allows blob DELETE",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/blobs/sha256:abc",
-			want:   http.StatusOK,
-		},
+		{"no capabilities denies read", peerWhoIs("a@e", "n1", ""), "", "team/app", ocimiddleware.AccessRead, false},
+		{"wrong cap key denies", peerWhoIs("a@e", "n1", "other.example/cap/registry", `{"role":"admin"}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"custom cap key allows", peerWhoIs("a@e", "n1", "corp.example/cap/oci", `{"role":"reader"}`), "corp.example/cap/oci", "library/alpine", ocimiddleware.AccessRead, true},
+
+		// Roles
+		{"reader allows read", peerWhoIs("r@e", "n1", capKey, `{"role":"reader"}`), "", "team/app", ocimiddleware.AccessRead, true},
+		{"reader allows repo list", peerWhoIs("r@e", "n1", capKey, `{"role":"reader"}`), "", "team/app", ocimiddleware.AccessList, true},
+		{"reader allows catalog", peerWhoIs("r@e", "n1", capKey, `{"role":"reader"}`), "", "*", ocimiddleware.AccessList, true},
+		{"reader denies write", peerWhoIs("r@e", "n1", capKey, `{"role":"reader"}`), "", "team/app", ocimiddleware.AccessWrite, false},
+		{"reader denies delete", peerWhoIs("r@e", "n1", capKey, `{"role":"reader"}`), "", "team/app", ocimiddleware.AccessDelete, false},
+
+		{"writer allows write", peerWhoIs("w@e", "n1", capKey, `{"role":"writer"}`), "", "team/app", ocimiddleware.AccessWrite, true},
+		{"writer denies delete", peerWhoIs("w@e", "n1", capKey, `{"role":"writer"}`), "", "team/app", ocimiddleware.AccessDelete, false},
+
+		{"admin allows delete", peerWhoIs("a@e", "n1", capKey, `{"role":"admin"}`), "", "team/app", ocimiddleware.AccessDelete, true},
+
 		// Scoped repository globs
-		{
-			name:   "scoped glob allows subtree match",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["team/**","library/*"],"actions":["pull","push"]}`),
-			method: http.MethodPut,
-			target: "/v2/team/sub/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "scoped glob allows single level match",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["team/**","library/*"],"actions":["pull","push"]}`),
-			method: http.MethodGet,
-			target: "/v2/library/alpine/manifests/latest",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "scoped glob denies nested mismatch on single star",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["library/*"],"actions":["pull"]}`),
-			method: http.MethodGet,
-			target: "/v2/library/nested/alpine/manifests/latest",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "scoped glob denies other repo",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["team/**"],"actions":["pull","push"]}`),
-			method: http.MethodGet,
-			target: "/v2/other/app/manifests/latest",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "actions without catalog denies catalog",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["**"],"actions":["pull","push"]}`),
-			method: http.MethodGet,
-			target: "/v2/_catalog",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "role and actions union",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["team/**"],"role":"reader","actions":["delete"]}`),
-			method: http.MethodDelete,
-			target: "/v2/team/app/manifests/v1",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "explicit empty repos grants nothing on repo-scoped action",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":[],"actions":["pull"]}`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "explicit empty repos with catalog allows catalog",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":[],"actions":["catalog"]}`),
-			method: http.MethodGet,
-			target: "/v2/_catalog",
-			want:   http.StatusOK,
-		},
-		// Cross-repo blob mount
-		{
-			name: "cross-repo mount allowed across two rules",
-			who: peerWhoIs("dev@example.com", "n1", capKey,
-				`{"repos":["library/**"],"actions":["pull"]}`,
-				`{"repos":["team/**"],"actions":["push"]}`,
-			),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/?mount=sha256:0123456789abcdef&from=library/alpine",
-			want:   http.StatusOK,
-		},
-		{
-			name:   "cross-repo mount denied without pull on source",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["team/**"],"actions":["pull","push"]}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/?mount=sha256:0123456789abcdef&from=secret/base",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "cross-repo mount denied without push on target",
-			who:    peerWhoIs("dev@example.com", "n1", capKey, `{"repos":["library/**"],"actions":["pull"]}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/?mount=sha256:0123456789abcdef&from=library/alpine",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "cross-repo mount denied for invalid from repo",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/?mount=sha256:0123456789abcdef&from=../secret",
-			want:   http.StatusForbidden,
-		},
-		// Invalid / malformed capability rules fail closed
-		{
-			name:   "invalid JSON rule denied",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `{invalid`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "null rule denied",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `null`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "unknown field typo denied (fails closed instead of matching **)",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `{"repo":["team/**"],"actions":["pull"]}`),
-			method: http.MethodGet,
-			target: "/v2/secret/app/manifests/latest",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "unknown role denied",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `{"role":"superuser"}`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "unknown action denied",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `{"actions":["write"]}`),
-			method: http.MethodGet,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "invalid glob in rule denied",
-			who:    peerWhoIs("bad@example.com", "n1", capKey, `{"repos":["team/**/bad"],"actions":["pull"]}`),
-			method: http.MethodGet,
-			target: "/v2/team/a/bad/manifests/latest",
-			want:   http.StatusForbidden,
-		},
-		{
-			name: "valid sibling rule still works alongside invalid rule",
-			who: peerWhoIs("dev@example.com", "n1", capKey,
-				`{"role":"superuser"}`,
-				`{"repos":["team/**"],"actions":["pull"]}`,
-			),
-			method: http.MethodGet,
-			target: "/v2/team/app/manifests/latest",
-			want:   http.StatusOK,
-		},
-		// Unrecognized paths and methods fail closed even for admin
-		{
-			name:   "POST /v2/ denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodPost,
-			target: "/v2/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "POST /v2/_catalog denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodPost,
-			target: "/v2/_catalog",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "unknown subpath denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/unknown/endpoint",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "GET /v2/repo/blobs/uploads/ denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/blobs/uploads/",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "GET /v2/repo/blobs/uploads without trailing slash denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/team/app/blobs/uploads",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "POST upload session denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodPost,
-			target: "/v2/team/app/blobs/uploads/sess-1",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "path traversal repo denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/team/../secret/manifests/latest",
-			want:   http.StatusForbidden,
-		},
-		{
-			name:   "invalid uppercase repo denied",
-			who:    peerWhoIs("admin@example.com", "n1", capKey, `{"role":"admin"}`),
-			method: http.MethodGet,
-			target: "/v2/Team/app/manifests/latest",
-			want:   http.StatusForbidden,
-		},
+		{"scoped subtree allows nested", peerWhoIs("d@e", "n1", capKey, `{"repos":["team/**","library/*"],"actions":["pull","push"]}`), "", "team/sub/app", ocimiddleware.AccessWrite, true},
+		{"scoped single star allows one segment", peerWhoIs("d@e", "n1", capKey, `{"repos":["library/*"],"actions":["pull"]}`), "", "library/alpine", ocimiddleware.AccessRead, true},
+		{"scoped single star denies nested", peerWhoIs("d@e", "n1", capKey, `{"repos":["library/*"],"actions":["pull"]}`), "", "library/nested/alpine", ocimiddleware.AccessRead, false},
+		{"scoped denies unrelated repo", peerWhoIs("d@e", "n1", capKey, `{"repos":["team/**"],"actions":["pull","push"]}`), "", "other/app", ocimiddleware.AccessRead, false},
+		{"actions without catalog denies catalog", peerWhoIs("d@e", "n1", capKey, `{"repos":["**"],"actions":["pull","push"]}`), "", "*", ocimiddleware.AccessList, false},
+		{"role and actions union", peerWhoIs("d@e", "n1", capKey, `{"repos":["team/**"],"role":"reader","actions":["delete"]}`), "", "team/app", ocimiddleware.AccessDelete, true},
+		{"explicit empty repos denies repo action", peerWhoIs("d@e", "n1", capKey, `{"repos":[],"actions":["pull"]}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"explicit empty repos allows catalog", peerWhoIs("d@e", "n1", capKey, `{"repos":[],"actions":["catalog"]}`), "", "*", ocimiddleware.AccessList, true},
+
+		// Invalid rules fail closed; valid sibling rules still apply
+		{"invalid JSON fails closed", peerWhoIs("b@e", "n1", capKey, `{not-json`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"unknown role fails closed", peerWhoIs("b@e", "n1", capKey, `{"role":"superuser"}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"unknown action fails closed", peerWhoIs("b@e", "n1", capKey, `{"actions":["destroy"]}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"unknown field fails closed", peerWhoIs("b@e", "n1", capKey, `{"role":"admin","extra":true}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"invalid repo glob fails closed", peerWhoIs("b@e", "n1", capKey, `{"repos":["team/**/bad"],"actions":["pull"]}`), "", "team/app", ocimiddleware.AccessRead, false},
+		{"valid rule alongside invalid rule succeeds", peerWhoIs("m@e", "n1", capKey, `{"role":"bogus"}`, `{"repos":["team/**"],"actions":["pull"]}`), "", "team/app", ocimiddleware.AccessRead, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := runCheck(t, tt.who, tt.capKey, tt.method, tt.target); got != tt.want {
-				t.Fatalf("%s %s: status = %d; want %d", tt.method, tt.target, got, tt.want)
+			err := check(t, tt.who, tt.capKey, tt.repo, tt.access)
+			if tt.wantAllow {
+				if err != nil {
+					t.Fatalf("expected allow, got %v", err)
+				}
+			} else {
+				if !errors.Is(err, oci.ErrDenied) {
+					t.Fatalf("expected oci.ErrDenied, got %v", err)
+				}
 			}
 		})
+	}
+
+	// Direct Go call without Tailscale context fails closed when enforcement is enabled.
+	t.Run("missing context fails closed", func(t *testing.T) {
+		client := mockWhoIsClient{fn: func(context.Context, string) (*apitype.WhoIsResponse, error) {
+			return nil, nil
+		}}
+		auth, err := NewAuthorizer(client, capKey, true, testLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped := auth.Wrap(ocimem.New())
+		if _, err := wrapped.ResolveTag(context.Background(), "team/app", "v1"); !errors.Is(err, oci.ErrDenied) {
+			t.Fatalf("expected oci.ErrDenied without auth context, got %v", err)
+		}
+	})
+}
+
+func TestDiscoveryEndpointEnforcement(t *testing.T) {
+	capKey := config.DefaultTailscaleCapability
+
+	run := func(t *testing.T, who *apitype.WhoIsResponse, method string) *httptest.ResponseRecorder {
+		t.Helper()
+		client := mockWhoIsClient{fn: func(context.Context, string) (*apitype.WhoIsResponse, error) {
+			return who, nil
+		}}
+		auth, err := NewAuthorizer(client, capKey, true, testLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := ociserver.New(auth.Wrap(ocimem.New()), &ociserver.ServerConfig{Logger: testLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(method, "/v2/", nil))
+		return rec
+	}
+
+	assertDeniedResponse(t, run(t, peerWhoIs("a@e", "n1", ""), http.MethodGet))
+	assertDeniedResponse(t, run(t, peerWhoIs("a@e", "n1", capKey, `{"repos":[],"actions":["pull"]}`), http.MethodGet))
+	assertDeniedResponse(t, run(t, peerWhoIs("a@e", "n1", capKey, `{"role":"admin"}`), http.MethodPost))
+
+	if rec := run(t, peerWhoIs("a@e", "n1", capKey, `{"role":"reader"}`), http.MethodGet); rec.Code != http.StatusOK {
+		t.Fatalf("GET /v2/ status = %d; want 200", rec.Code)
+	}
+	if rec := run(t, peerWhoIs("a@e", "n1", capKey, `{"role":"reader"}`), http.MethodHead); rec.Code != http.StatusOK {
+		t.Fatalf("HEAD /v2/ status = %d; want 200", rec.Code)
 	}
 }
 
@@ -600,6 +315,7 @@ func TestOCIServerIntegration(t *testing.T) {
 		"100.64.0.2:1000": peerWhoIs("writer@example.com", "writer-box", capKey, `{"repos":["team/**"],"role":"writer"}`),
 		"100.64.0.3:1000": peerWhoIs("reader@example.com", "reader-box", capKey, `{"repos":["team/**"],"role":"reader"}`),
 		"100.64.0.4:1000": peerWhoIs("outsider@example.com", "other-box", ""),
+		"100.64.0.5:1000": peerWhoIs("nocat@example.com", "nocat-box", capKey, `{"repos":["**"],"actions":["pull"]}`),
 	}
 
 	client := mockWhoIsClient{fn: func(_ context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
@@ -615,7 +331,14 @@ func TestOCIServerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := ociserver.New(server.WithAuthorizer(ocimem.New(), auth), &ociserver.ServerConfig{
+	mem := ocimem.New()
+	// Seed a separate repository outside team/** to verify isolation and catalog filtering.
+	secretManifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`)
+	if _, err := mem.PushManifest(context.Background(), "other/secret", secretManifest, oci.MediaTypeImageIndex, &oci.PushManifestParameters{Tags: []string{"v1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := ociserver.New(auth.Wrap(mem), &ociserver.ServerConfig{
 		Logger: testLogger(),
 	})
 	if err != nil {
@@ -700,7 +423,7 @@ func TestOCIServerIntegration(t *testing.T) {
 		t.Fatalf("put manifest status = %d; want 201 (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	// Reader can pull the manifest, blob, tags list, tag history, and catalog
+	// Reader can pull the manifest, blob, tags list, and tag history on team/app
 	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/team/app/manifests/v1", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("reader get manifest status = %d; want 200", rec.Code)
 	}
@@ -713,10 +436,29 @@ func TestOCIServerIntegration(t *testing.T) {
 	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/team/app/_oci/tag-history/v1", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("reader get tag history status = %d; want 200", rec.Code)
 	}
-	if rec := doReq("100.64.0.3:1000", http.MethodGet, "/v2/_catalog", nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("reader get catalog status = %d; want 200", rec.Code)
+
+	// /v2/_catalog filters repositories per caller's pull grants
+	getCatalog := func(peerAddr string) []string {
+		rec := doReq(peerAddr, http.MethodGet, "/v2/_catalog", nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s /v2/_catalog status = %d; want 200 (body=%s)", peerAddr, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Repositories []string `json:"repositories"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Repositories
+	}
+	if repos := getCatalog("100.64.0.3:1000"); !slices.Equal(repos, []string{"team/app"}) {
+		t.Fatalf("reader catalog = %v; want [team/app]", repos)
+	}
+	if repos := getCatalog("100.64.0.1:1000"); !slices.Equal(repos, []string{"other/secret", "team/app"}) {
+		t.Fatalf("admin catalog = %v; want [other/secret team/app]", repos)
 	}
 	assertDeniedResponse(t, doReq("100.64.0.4:1000", http.MethodGet, "/v2/_catalog", nil, ""))
+	assertDeniedResponse(t, doReq("100.64.0.5:1000", http.MethodGet, "/v2/_catalog", nil, ""))
 
 	// Writer can cross-repo mount from team/app to team/copy (has pull+push on team/**)
 	rec = doReq("100.64.0.2:1000", http.MethodPost, "/v2/team/copy/blobs/uploads/?mount="+configDigest+"&from=team/app", nil, "")
@@ -727,8 +469,9 @@ func TestOCIServerIntegration(t *testing.T) {
 	// Writer cannot cross-repo mount from other/secret (lacks pull on other/secret)
 	assertDeniedResponse(t, doReq("100.64.0.2:1000", http.MethodPost, "/v2/team/copy/blobs/uploads/?mount="+configDigest+"&from=other/secret", nil, ""))
 
-	// Writer cannot delete manifest
+	// Writer cannot delete manifest or blob (gets 403 DENIED, not 405)
 	assertDeniedResponse(t, doReq("100.64.0.2:1000", http.MethodDelete, "/v2/team/app/manifests/"+manifestDigest, nil, ""))
+	assertDeniedResponse(t, doReq("100.64.0.2:1000", http.MethodDelete, "/v2/team/app/blobs/"+configDigest, nil, ""))
 
 	// Admin can delete manifest
 	if rec := doReq("100.64.0.1:1000", http.MethodDelete, "/v2/team/app/manifests/"+manifestDigest, nil, ""); rec.Code != http.StatusAccepted {

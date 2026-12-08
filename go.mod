@@ -3,7 +3,7 @@ module github.com/ohseeeye/registry
 go 1.27.4
 
 require (
-	github.com/ohseeeye/oci v0.2.2
+	github.com/ohseeeye/oci v0.2.3
 	github.com/ohseeeye/oci/ocisqlite v0.2.0
 	gopkg.in/yaml.v3 v3.0.1
 	tailscale.com v1.106.4

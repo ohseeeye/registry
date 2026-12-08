@@ -145,9 +145,7 @@ func run() error {
 		return errors.Join(fmt.Errorf("tsnet listen: %w", err), tsSrv.Close(), closeBackends())
 	}
 
-	if err := server.Serve(ctx, listener, registry, flags.shutdownTimeout, &server.Options{
-		Authorizer: auth,
-	}); err != nil {
+	if err := server.Serve(ctx, listener, auth.Wrap(registry), flags.shutdownTimeout, nil); err != nil {
 		// main exits on failure. Do not close SQLite pools underneath handlers
 		// still unwinding after a forced shutdown.
 		return errors.Join(err, tsSrv.Close())

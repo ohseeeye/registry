@@ -12,15 +12,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ohseeeye/oci"
+	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ociserver"
-	"github.com/ohseeeye/oci/pkg/ociref"
 	"github.com/ohseeeye/registry/internal/config"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
-
-const deniedErrorBody = `{"errors":[{"code":"DENIED","message":"requested access to the resource is denied"}]}`
 
 // WhoIsClient resolves Tailscale peer identity and capabilities for an incoming
 // connection's remote address. *local.Client satisfies this interface.
@@ -39,7 +38,10 @@ type PeerIdentity struct {
 	Tags        []string
 }
 
-type peerIdentityContextKey struct{}
+type (
+	peerIdentityContextKey struct{}
+	rulesContextKey        struct{}
+)
 
 // WithPeerIdentity returns a derived context carrying the Tailscale peer identity.
 func WithPeerIdentity(ctx context.Context, id PeerIdentity) context.Context {
@@ -47,7 +49,7 @@ func WithPeerIdentity(ctx context.Context, id PeerIdentity) context.Context {
 }
 
 // PeerIdentityFromContext retrieves the Tailscale peer identity attached by
-// Authorizer.Middleware, if present.
+// Authorizer.Authorize, if present.
 func PeerIdentityFromContext(ctx context.Context) (PeerIdentity, bool) {
 	id, ok := ctx.Value(peerIdentityContextKey{}).(PeerIdentity)
 	return id, ok
@@ -102,11 +104,6 @@ const (
 	actionCatalog
 	actionDiscover
 )
-
-type accessCheck struct {
-	action ociAction
-	repo   string
-}
 
 type parsedRule struct {
 	actions ociAction
@@ -180,18 +177,27 @@ func (r parsedRule) canGrantAnything() bool {
 	return r.actions&(actionPull|actionPush|actionDelete) != 0 && len(r.repos) > 0
 }
 
-func (r parsedRule) allows(check accessCheck) bool {
-	if check.action == actionDiscover {
+func (r parsedRule) allows(action ociAction, repo string) bool {
+	if action == actionDiscover {
 		return r.canGrantAnything()
 	}
-	if r.actions&check.action == 0 {
+	if r.actions&action == 0 {
 		return false
 	}
-	if check.action == actionCatalog {
+	if action == actionCatalog {
 		return true
 	}
 	for _, pattern := range r.repos {
-		if config.MatchRepository(pattern, check.repo) {
+		if config.MatchRepository(pattern, repo) {
+			return true
+		}
+	}
+	return false
+}
+
+func rulesPermit(rules []parsedRule, action ociAction, repo string) bool {
+	for _, rule := range rules {
+		if rule.allows(action, repo) {
 			return true
 		}
 	}
@@ -200,7 +206,8 @@ func (r parsedRule) allows(check accessCheck) bool {
 
 // Authorizer authenticates Tailscale peers via WhoIs and optionally enforces
 // Tailscale ACL app capability grants on OCI /v2 requests. It implements
-// ociserver.Authorizer.
+// ociserver.Authorizer and wraps registries via Wrap using
+// ocimiddleware.AccessCheckerContext.
 type Authorizer struct {
 	client              WhoIsClient
 	capKey              tailcfg.PeerCapability
@@ -233,50 +240,83 @@ func NewAuthorizer(client WhoIsClient, capKey string, enforceCapabilities bool, 
 	}, nil
 }
 
+// Wrap returns a registry secured by this Authorizer. When capability
+// enforcement is enabled, every OCI operation (including cross-repo mounts and
+// per-repository /v2/_catalog filtering) is enforced via
+// ocimiddleware.AccessCheckerContext. Optional capabilities such as
+// oci.TagHistory are preserved by ociserver.WithAuthorizer.
+func (a *Authorizer) Wrap(backend oci.Registry) oci.Registry {
+	if a.enforceCapabilities {
+		backend = ocimiddleware.AccessCheckerContext(backend, a.checkAccess)
+	}
+	return ociserver.WithAuthorizer(backend, a)
+}
+
 // Authorize implements ociserver.Authorizer, authenticating incoming requests
-// via Tailscale WhoIs, attaching PeerIdentity to the request context, and
-// enforcing capability grants when configured.
+// via Tailscale WhoIs, attaching PeerIdentity (and parsed capability rules when
+// enforcement is enabled) to the request context, and gating /v2/ discovery.
 func (a *Authorizer) Authorize(w http.ResponseWriter, r *http.Request, repo, _ string, next http.Handler) {
 	who, err := a.client.WhoIs(r.Context(), r.RemoteAddr)
 	if err != nil || who == nil {
 		a.logger.WarnContext(r.Context(), "tailscale whois failed", "remote_addr", r.RemoteAddr, "error", err)
-		writeDenied(w)
+		ociserver.DeniedError("").ServeHTTP(w, r)
 		return
 	}
 
 	peer := peerIdentityFromWhoIs(who)
-	r = r.WithContext(WithPeerIdentity(r.Context(), peer))
+	ctx := WithPeerIdentity(r.Context(), peer)
 
 	if !a.enforceCapabilities {
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(ctx))
 		return
 	}
 
-	checks, ok := parseOCIRequest(r, repo)
-	if !ok {
-		a.logger.WarnContext(r.Context(), "tailscale request denied: unrecognized OCI endpoint",
-			"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path)
-		writeDenied(w)
-		return
+	rules := a.parseRules(ctx, peer, who.CapMap[a.capKey])
+	ctx = context.WithValue(ctx, rulesContextKey{}, rules)
+
+	// /v2/ discovery does not invoke a Registry method, so gate it here.
+	if repo == "" && r.URL.Path == "/v2/" {
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || !rulesPermit(rules, actionDiscover, "") {
+			a.logger.WarnContext(ctx, "tailscale request denied: insufficient capability",
+				"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path, "capability", string(a.capKey))
+			ociserver.DeniedError("").ServeHTTP(w, r)
+			return
+		}
 	}
 
-	rules := a.parseRules(r.Context(), peer, who.CapMap[a.capKey])
-	if !rulesPermitAll(rules, checks) {
-		a.logger.WarnContext(r.Context(), "tailscale request denied: insufficient capability",
-			"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path, "capability", string(a.capKey))
-		writeDenied(w)
-		return
-	}
-
-	next.ServeHTTP(w, r)
+	next.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// Middleware wraps an http.Handler with Tailscale WhoIs authentication and
-// optional capability enforcement.
-func (a *Authorizer) Middleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.Authorize(w, r, "", "", next)
-	})
+func (a *Authorizer) checkAccess(ctx context.Context, repo string, access ocimiddleware.AccessKind) error {
+	rules, ok := ctx.Value(rulesContextKey{}).([]parsedRule)
+	if !ok {
+		return ociserver.DeniedError("")
+	}
+
+	var action ociAction
+	checkRepo := repo
+	switch {
+	case access == ocimiddleware.AccessList && repo == "*":
+		action = actionCatalog
+		checkRepo = ""
+	case access == ocimiddleware.AccessRead || access == ocimiddleware.AccessList:
+		action = actionPull
+	case access == ocimiddleware.AccessWrite:
+		action = actionPush
+	case access == ocimiddleware.AccessDelete:
+		action = actionDelete
+	default:
+		return ociserver.DeniedError("")
+	}
+
+	if rulesPermit(rules, action, checkRepo) {
+		return nil
+	}
+
+	peer, _ := PeerIdentityFromContext(ctx)
+	a.logger.WarnContext(ctx, "tailscale request denied: insufficient capability",
+		"peer", peer.LoginName, "node", peer.NodeName, "repo", repo, "access", access, "capability", string(a.capKey))
+	return ociserver.DeniedError("")
 }
 
 func (a *Authorizer) parseRules(ctx context.Context, peer PeerIdentity, rawRules []tailcfg.RawMessage) []parsedRule {
@@ -294,180 +334,4 @@ func (a *Authorizer) parseRules(ctx context.Context, peer PeerIdentity, rawRules
 		rules = append(rules, rule)
 	}
 	return rules
-}
-
-func rulesPermitAll(rules []parsedRule, checks []accessCheck) bool {
-	if len(checks) == 0 || len(rules) == 0 {
-		return false
-	}
-	for _, check := range checks {
-		permitted := false
-		for _, rule := range rules {
-			if rule.allows(check) {
-				permitted = true
-				break
-			}
-		}
-		if !permitted {
-			return false
-		}
-	}
-	return true
-}
-
-func parseOCIRequest(r *http.Request, routedRepo string) ([]accessCheck, bool) {
-	path := r.URL.Path
-	if path == "/v2/" {
-		if routedRepo == "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			return []accessCheck{{action: actionDiscover}}, true
-		}
-		return nil, false
-	}
-	if path == "/v2/_catalog" {
-		if routedRepo == "" && r.Method == http.MethodGet {
-			return []accessCheck{{action: actionCatalog}}, true
-		}
-		return nil, false
-	}
-	rest, ok := strings.CutPrefix(path, "/v2/")
-	if !ok || rest == "" {
-		return nil, false
-	}
-
-	if routedRepo != "" {
-		if !ociref.IsValidRepository(routedRepo) {
-			return nil, false
-		}
-		suffix, ok := strings.CutPrefix(rest, routedRepo+"/")
-		if !ok {
-			return nil, false
-		}
-		return parseRepoOperation(r, routedRepo, suffix)
-	}
-
-	// Fallback when invoked as standalone HTTP middleware without ociserver
-	// path parameters: infer the repository and operation suffix from the path.
-	if repo, ok := strings.CutSuffix(rest, "/blobs/uploads/"); ok {
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
-		return parseRepoOperation(r, repo, "blobs/uploads/")
-	}
-	parts := strings.Split(rest, "/")
-	n := len(parts)
-	switch {
-	case n >= 4 && parts[n-3] == "blobs" && parts[n-2] == "uploads" && parts[n-1] != "":
-		repo := strings.Join(parts[:n-3], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
-		return parseRepoOperation(r, repo, "blobs/uploads/"+parts[n-1])
-	case n >= 4 && parts[n-3] == "_oci" && parts[n-2] == "tag-history" && parts[n-1] != "":
-		repo := strings.Join(parts[:n-3], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
-		return parseRepoOperation(r, repo, "_oci/tag-history/"+parts[n-1])
-	case n >= 3 && (parts[n-2] == "tags" || parts[n-2] == "manifests" || parts[n-2] == "blobs" || parts[n-2] == "referrers") && parts[n-1] != "":
-		repo := strings.Join(parts[:n-2], "/")
-		if !ociref.IsValidRepository(repo) {
-			return nil, false
-		}
-		return parseRepoOperation(r, repo, parts[n-2]+"/"+parts[n-1])
-	default:
-		return nil, false
-	}
-}
-
-func parseRepoOperation(r *http.Request, repo, suffix string) ([]accessCheck, bool) {
-	// Start upload or cross-repo blob mount: POST /v2/<repo>/blobs/uploads/
-	if suffix == "blobs/uploads/" {
-		if r.Method != http.MethodPost {
-			return nil, false
-		}
-		checks := []accessCheck{{action: actionPush, repo: repo}}
-		q := r.URL.Query()
-		if mount, from := q.Get("mount"), q.Get("from"); mount != "" && from != "" {
-			if !ociref.IsValidRepository(from) {
-				return nil, false
-			}
-			checks = append(checks, accessCheck{action: actionPull, repo: from})
-		}
-		return checks, true
-	}
-
-	// Upload session operations: /v2/<repo>/blobs/uploads/<session>
-	if session, ok := strings.CutPrefix(suffix, "blobs/uploads/"); ok && session != "" && !strings.Contains(session, "/") {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodPatch, http.MethodPut, http.MethodDelete:
-			return []accessCheck{{action: actionPush, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	// Tag history extension: /v2/<repo>/_oci/tag-history/<tag>
-	if tag, ok := strings.CutPrefix(suffix, "_oci/tag-history/"); ok && tag != "" && !strings.Contains(tag, "/") {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead:
-			return []accessCheck{{action: actionPull, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	// Tags list: /v2/<repo>/tags/list
-	if suffix == "tags/list" {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead:
-			return []accessCheck{{action: actionPull, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	// Manifests: /v2/<repo>/manifests/<ref>
-	if ref, ok := strings.CutPrefix(suffix, "manifests/"); ok && ref != "" && !strings.Contains(ref, "/") {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead:
-			return []accessCheck{{action: actionPull, repo: repo}}, true
-		case http.MethodPut:
-			return []accessCheck{{action: actionPush, repo: repo}}, true
-		case http.MethodDelete:
-			return []accessCheck{{action: actionDelete, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	// Blobs: /v2/<repo>/blobs/<digest>
-	if digest, ok := strings.CutPrefix(suffix, "blobs/"); ok && digest != "" && digest != "uploads" && !strings.Contains(digest, "/") {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead:
-			return []accessCheck{{action: actionPull, repo: repo}}, true
-		case http.MethodDelete:
-			return []accessCheck{{action: actionDelete, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	// Referrers: /v2/<repo>/referrers/<digest>
-	if digest, ok := strings.CutPrefix(suffix, "referrers/"); ok && digest != "" && !strings.Contains(digest, "/") {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead:
-			return []accessCheck{{action: actionPull, repo: repo}}, true
-		default:
-			return nil, false
-		}
-	}
-
-	return nil, false
-}
-
-func writeDenied(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = io.WriteString(w, deniedErrorBody)
 }

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ociserver"
 )
@@ -205,12 +204,6 @@ func TestServeRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
-type authorizerFunc func(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler)
-
-func (f authorizerFunc) Authorize(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler) {
-	f(w, r, repo, reference, next)
-}
-
 func TestServeAppliesAuthorizer(t *testing.T) {
 	listener := newPipeListener()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -218,7 +211,7 @@ func TestServeAppliesAuthorizer(t *testing.T) {
 
 	authCalled := make(chan struct{}, 1)
 	opts := &Options{
-		Authorizer: authorizerFunc(func(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
+		Authorizer: ociserver.AuthorizerFunc(func(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
 			select {
 			case authCalled <- struct{}{}:
 			default:
@@ -282,25 +275,13 @@ func TestServeAppliesAuthorizer(t *testing.T) {
 }
 
 func TestNewHandlerWithAuthorizer(t *testing.T) {
-	backend := ocimem.New()
-	auth := authorizerFunc(func(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler) {
+	auth := ociserver.AuthorizerFunc(func(w http.ResponseWriter, r *http.Request, repo, reference string, next http.Handler) {
 		w.Header().Set("X-Auth-Checked", "true")
 		w.Header().Set("X-Auth-Repo", repo)
 		w.Header().Set("X-Auth-Ref", reference)
 		next.ServeHTTP(w, r)
 	})
-	wrapped := WithAuthorizer(backend, auth)
-	if _, ok := wrapped.(ociserver.Authorizer); !ok {
-		t.Fatal("WithAuthorizer result must implement ociserver.Authorizer")
-	}
-	if _, ok := wrapped.(oci.TagHistory); !ok {
-		t.Fatal("WithAuthorizer must preserve oci.TagHistory")
-	}
-	if _, ok := WithAuthorizer(&oci.Funcs{}, auth).(oci.TagHistory); ok {
-		t.Fatal("WithAuthorizer must not synthesize oci.TagHistory on backends without it")
-	}
-
-	h, err := newHandler(backend, &Options{Authorizer: auth})
+	h, err := newHandler(ocimem.New(), &Options{Authorizer: auth})
 	if err != nil {
 		t.Fatal(err)
 	}
