@@ -150,7 +150,7 @@ docker run --rm --name registry --stop-timeout 35 \
 
 Images include system CA certificates and writable `/tmp` space for the cache's
 temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
-`github.com/ohseeeye/oci` (`v0.2.2`, with `ocisqlite` `v0.2.0`).
+`github.com/ohseeeye/oci` (`v0.2.3`, with `ocisqlite` `v0.2.0`).
 
 ## Optional HTTP Basic authentication
 

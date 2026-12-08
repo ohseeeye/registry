@@ -3,7 +3,7 @@ module github.com/ohseeeye/registry
 go 1.26.0
 
 require (
-	github.com/ohseeeye/oci v0.2.2
+	github.com/ohseeeye/oci v0.2.3
 	github.com/ohseeeye/oci/ocisqlite v0.2.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/term v0.48.0

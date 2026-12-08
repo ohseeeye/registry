@@ -5,17 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"unicode"
 
 	"github.com/ohseeeye/oci/ociserver"
+	"github.com/ohseeeye/oci/pkg/ociauth"
 	"golang.org/x/crypto/bcrypt"
 )
 
-const (
-	defaultRealm     = "registry"
-	unauthorizedBody = `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`
-)
+const defaultRealm = "registry"
 
 // Principal identifies an authenticated caller attached to a request context.
 type Principal struct {
@@ -58,21 +55,16 @@ func ValidateUsername(username string) error {
 // ValidateRealm checks that realm is safe for a quoted WWW-Authenticate header
 // parameter. An empty realm is allowed and defaults to "registry".
 func ValidateRealm(realm string) error {
-	if strings.ContainsAny(realm, "\"\\\r\n") {
-		return fmt.Errorf("invalid realm %q: must not contain quotes, backslashes, or line breaks", realm)
+	if realm == "" {
+		return nil
 	}
-	for _, r := range realm {
-		if unicode.IsControl(r) {
-			return fmt.Errorf("invalid realm %q: must not contain control characters", realm)
-		}
-	}
-	return nil
+	_, err := ociauth.BasicChallenge(realm)
+	return err
 }
 
 // BasicAuthenticator verifies HTTP Basic credentials against a static user set.
 // It implements ociserver.Authorizer.
 type BasicAuthenticator struct {
-	realm     string
 	challenge string
 	users     map[string]Verifier
 	dummy     Verifier
@@ -86,7 +78,8 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 	if realm == "" {
 		realm = defaultRealm
 	}
-	if err := ValidateRealm(realm); err != nil {
+	challenge, err := ociauth.BasicChallenge(realm)
+	if err != nil {
 		return nil, err
 	}
 	if len(users) == 0 {
@@ -115,8 +108,7 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 		return nil, fmt.Errorf("parse dummy verifier: %w", err)
 	}
 	return &BasicAuthenticator{
-		realm:     realm,
-		challenge: fmt.Sprintf(`Basic realm="%s"`, realm),
+		challenge: challenge,
 		users:     verifiers,
 		dummy:     dummy,
 	}, nil
@@ -125,22 +117,22 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 // Authorize implements ociserver.Authorizer, verifying HTTP Basic credentials
 // and attaching the authenticated Principal to the request context on success.
 func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
-	username, password, ok := r.BasicAuth()
-	if !ok {
-		writeUnauthorized(w, a.challenge)
+	creds, err := ociauth.ParseRequestAuthorization(r)
+	if err != nil || creds.Scheme != ociauth.SchemeBasic {
+		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
 		return
 	}
-	verifier, exists := a.users[username]
+	verifier, exists := a.users[creds.Username]
 	if !exists {
-		_ = a.dummy.Verify(password)
-		writeUnauthorized(w, a.challenge)
+		_ = a.dummy.Verify(creds.Password)
+		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
 		return
 	}
-	if !verifier.Verify(password) {
-		writeUnauthorized(w, a.challenge)
+	if !verifier.Verify(creds.Password) {
+		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
 		return
 	}
-	ctx := WithPrincipal(r.Context(), Principal{Username: username})
+	ctx := WithPrincipal(r.Context(), Principal{Username: creds.Username})
 	next.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -149,12 +141,4 @@ func (a *BasicAuthenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.Authorize(w, r, "", "", next)
 	})
-}
-
-func writeUnauthorized(w http.ResponseWriter, challenge string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("WWW-Authenticate", challenge)
-	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
-	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(unauthorizedBody))
 }

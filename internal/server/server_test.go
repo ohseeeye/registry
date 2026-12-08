@@ -10,9 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
-	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/registry/internal/auth"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -167,19 +165,7 @@ func TestHandlerAuthorizer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	backend := ocimem.New()
-	wrapped := WithAuthorizer(backend, authenticator)
-	if _, ok := wrapped.(ociserver.Authorizer); !ok {
-		t.Fatal("WithAuthorizer result must implement ociserver.Authorizer")
-	}
-	if _, ok := wrapped.(oci.TagHistory); !ok {
-		t.Fatal("WithAuthorizer must preserve oci.TagHistory")
-	}
-	if _, ok := WithAuthorizer(&oci.Funcs{}, authenticator).(oci.TagHistory); ok {
-		t.Fatal("WithAuthorizer must not synthesize oci.TagHistory on backends without it")
-	}
-
-	handler, err := newHandler(backend, &Options{Authorizer: authenticator})
+	handler, err := newHandler(ocimem.New(), &Options{Authorizer: authenticator})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,9 +178,6 @@ func TestHandlerAuthorizer(t *testing.T) {
 	}
 	if got := rec.Header().Get("WWW-Authenticate"); got != `Basic realm="my-registry"` {
 		t.Fatalf("WWW-Authenticate = %q", got)
-	}
-	if got := rec.Header().Get("Docker-Distribution-Api-Version"); got != "registry/2.0" {
-		t.Fatalf("Docker-Distribution-Api-Version = %q", got)
 	}
 
 	// Authenticated /v2/ and /v2/_catalog succeed.

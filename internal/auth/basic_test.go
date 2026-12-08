@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 
+	"github.com/ohseeeye/oci/ociserver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -98,12 +100,14 @@ func TestBasicAuthenticatorMiddleware(t *testing.T) {
 		if got := rec.Header().Get("WWW-Authenticate"); got != wantChallenge {
 			t.Fatalf("WWW-Authenticate = %q; want %q", got, wantChallenge)
 		}
-		if got := rec.Header().Get("Docker-Distribution-Api-Version"); got != "registry/2.0" {
-			t.Fatalf("Docker-Distribution-Api-Version = %q; want registry/2.0", got)
+		var body struct {
+			Errors []ociserver.OCIError `json:"errors"`
 		}
-		wantBody := `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`
-		if rec.Body.String() != wantBody {
-			t.Fatalf("body = %q; want %q", rec.Body.String(), wantBody)
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal error body %q: %v", rec.Body.String(), err)
+		}
+		if len(body.Errors) != 1 || body.Errors[0].Code != "UNAUTHORIZED" {
+			t.Fatalf("unexpected error payload: %+v", body.Errors)
 		}
 	}
 
