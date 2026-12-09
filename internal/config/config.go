@@ -15,8 +15,25 @@ import (
 )
 
 type Config struct {
-	Version   int        `yaml:"version"`
-	Upstreams []Upstream `yaml:"upstreams"`
+	Version   int         `yaml:"version"`
+	Auth      *AuthConfig `yaml:"auth"`
+	UI        *UIConfig   `yaml:"ui"`
+	Upstreams []Upstream  `yaml:"upstreams"`
+}
+
+type AuthConfig struct {
+	Realm string           `yaml:"realm"`
+	Basic *BasicAuthConfig `yaml:"basic"`
+}
+
+type BasicAuthConfig struct {
+	HtpasswdFile string       `yaml:"htpasswd_file"`
+	Users        []UserConfig `yaml:"users"`
+}
+
+type UserConfig struct {
+	Username     string `yaml:"username"`
+	PasswordHash string `yaml:"password_hash"`
 }
 
 type Upstream struct {
@@ -56,6 +73,9 @@ func Load(filename string) (Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
+	if cfg.Auth != nil && cfg.Auth.Basic != nil && cfg.Auth.Basic.HtpasswdFile != "" && !filepath.IsAbs(cfg.Auth.Basic.HtpasswdFile) {
+		cfg.Auth.Basic.HtpasswdFile = filepath.Join(filepath.Dir(filename), cfg.Auth.Basic.HtpasswdFile)
+	}
 	for i := range cfg.Upstreams {
 		u := &cfg.Upstreams[i]
 		if u.PasswordFile != "" && !filepath.IsAbs(u.PasswordFile) {
@@ -68,6 +88,16 @@ func Load(filename string) (Config, error) {
 func (cfg Config) Validate() error {
 	if cfg.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (want 1)", cfg.Version)
+	}
+	if cfg.Auth != nil {
+		if err := validateAuth(cfg.Auth); err != nil {
+			return err
+		}
+	}
+	if cfg.UI != nil {
+		if err := cfg.UI.Validate(); err != nil {
+			return fmt.Errorf("ui: %w", err)
+		}
 	}
 	names := make(map[string]bool)
 	for i, u := range cfg.Upstreams {

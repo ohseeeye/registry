@@ -9,9 +9,11 @@ directory, `main.go`, and Dockerfile; HTTP lifecycle code lives in `internal/ser
 | `sqlite/` | `ocisqlite`: SQLite metadata and files for content | Persists in the data directory |
 | `mem/` | `ocimem`: everything in memory | Lost when the process exits |
 
-Both serve plain HTTP without authentication. Local binaries bind to loopback
-by default. Put a TLS and authentication proxy in front when exposing a registry
-beyond local development.
+Both serve plain HTTP and are unauthenticated by default (optional HTTP Basic
+authentication can be configured in `registry.yaml`). Local binaries bind to
+loopback by default. Put a TLS-terminating proxy in front when exposing a
+registry beyond local development so credentials and image traffic are not sent
+in plaintext.
 
 ## Run locally
 
@@ -147,9 +149,89 @@ docker run --rm --name registry --stop-timeout 35 \
 ```
 
 Images include system CA certificates and writable `/tmp` space for the cache's
-temporary blob downloads. The cache implementation is `ocimiddleware.Cache`.
-Its merge revision `b9b865f9ccf1` is pinned as a Go pseudo-version because the
-newest published core tag, `v0.0.8`, does not contain it. SQLite uses `v0.0.3`.
+temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
+`github.com/ohseeeye/oci` (`v0.2.4`, with `ocisqlite` `v0.2.0` and `ociui` `v0.0.1`).
+
+## Embedded web UI (`ociui`)
+
+Both `sqlite` and `mem` serve the embedded [`ociui`](https://github.com/ohseeeye/oci/tree/main/ociui)
+web browser alongside the `/v2` OCI API by default, with tag/manifest management
+actions (delete tag/manifest, retag) enabled out of the box. Requests to `/v2`
+and `/v2/...` always route exclusively to `ociserver`; all other paths are
+served by `ociui`.
+
+Lock down management actions (read-only UI) or disable the UI altogether with
+CLI flags (`-ui-allow-manage=false`, `-ui=false`) or in `registry.yaml` (CLI
+flags override YAML):
+
+```yaml
+version: 1
+ui:
+  enabled: true       # default: true; set false to serve only /v2
+  allow_manage: true  # default: true; set false for read-only browsing
+  session_ttl: 24h    # optional browser login session lifetime when auth is configured
+```
+
+When `auth` is configured, the web UI automatically requires sign-in at `/_login`
+using the same `htpasswd_file` and inline `users` credentials and issues an
+`HttpOnly; SameSite=Lax` session cookie.
+
+## Optional HTTP Basic authentication
+
+Add an `auth` section to `registry.yaml` to require HTTP Basic credentials on
+every `/v2` OCI route. Omit `auth` to keep the registry unauthenticated.
+
+```yaml
+version: 1
+auth:
+  realm: registry # optional; defaults to "registry"
+  basic:
+    # Optional path to an htpasswd-style file ("username:hash" per line).
+    # Relative paths resolve beside the YAML file.
+    htpasswd_file: /run/secrets/htpasswd
+    # Optional inline user entries.
+    users:
+      - username: alice
+        password_hash: "$argon2id$v=19$m=65536,t=3,p=4$..."
+      - username: bob
+        password_hash: "$2y$10$..."
+```
+
+When `auth` is configured, `auth.basic` must supply at least one user from
+`htpasswd_file` and/or `users`—empty user sets, duplicate usernames (within
+either source or across both), missing files, and unsupported hashes fail
+startup.
+
+Supported password hash formats (detected automatically by prefix):
+
+- **Argon2id** (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>` PHC string)
+- **bcrypt** (`$2a$`, `$2b$`, `$2y$`), compatible with Apache `htpasswd -nbB`
+  and Docker Distribution htpasswd files
+
+Plaintext passwords and legacy/weak hashes (`$apr1$`, `{SHA}`, `$1$`, `$5$`,
+`$6$`) are rejected at startup. In `htpasswd_file`, blank lines and lines
+beginning with `#` are ignored; each remaining line must be `username:hash`.
+
+Generate ready-to-paste hashes with the built-in `hash-password` subcommand on
+either binary (or with standard tools such as `htpasswd -nbB`):
+
+```sh
+# Interactive prompt (default: argon2id):
+go run ./sqlite hash-password
+
+# Pipe from stdin, or select bcrypt with an optional cost:
+printf '%s\n' 'my-secret' | go run ./sqlite hash-password
+printf '%s\n' 'my-secret' | go run ./mem hash-password -algo bcrypt -cost 12
+```
+
+When reading from stdin, a single trailing LF or CRLF is trimmed while spaces
+are preserved.
+
+HTTP Basic sends credentials on every request, so terminate TLS in front of the
+registry whenever clients connect over an untrusted network. Inline users are
+structured as objects (`username`, `password_hash`) and the middleware attaches
+the authenticated principal to the request context so per-user roles or
+repository permissions can be layered on later without changing the schema.
 
 ## Versions and image tags
 

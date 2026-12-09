@@ -6,10 +6,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociui"
+	"github.com/ohseeeye/registry/internal/auth"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestGracefulShutdownDrainsRequests(t *testing.T) {
@@ -139,5 +143,147 @@ func TestRunReportsListenFailure(t *testing.T) {
 	defer listener.Close()
 	if err := Run(context.Background(), listener.Addr().String(), ocimem.New(), time.Second); err == nil {
 		t.Fatal("expected an error for an occupied address")
+	}
+}
+
+func TestServeRejectsInvalidTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		if err := Serve(context.Background(), nil, ocimem.New(), timeout, nil); err == nil {
+			t.Fatalf("Serve accepted timeout %v", timeout)
+		}
+	}
+}
+
+func TestHandlerAuthorizer(t *testing.T) {
+	hash, err := auth.HashBcrypt("s3cr3t", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator, err := auth.NewBasicAuthenticator("my-registry", []auth.User{
+		{Username: "alice", PasswordHash: hash},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := newHandler(ocimem.New(), &Options{Authorizer: authenticator})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated /v2/ is rejected with OCI UNAUTHORIZED challenge.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v2/ without auth: got %d; want 401", rec.Code)
+	}
+	if got := rec.Header().Get("WWW-Authenticate"); got != `Basic realm="my-registry"` {
+		t.Fatalf("WWW-Authenticate = %q", got)
+	}
+
+	// Authenticated /v2/ and /v2/_catalog succeed.
+	for _, target := range []string{"/v2/", "/v2/_catalog"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.SetBasicAuth("alice", "s3cr3t")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with auth: got %d; want 200", target, rec.Code)
+		}
+	}
+
+	// Unauthenticated OCI routes (including /v2/_catalog and tag history) are rejected.
+	for _, target := range []string{"/v2/_catalog", "/v2/app/tags/list", "/v2/app/_oci/tag-history/latest"} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s without auth: got %d; want 401", target, rec.Code)
+		}
+	}
+
+	// Authenticated OCI route passes through to the registry handler.
+	req := httptest.NewRequest(http.MethodGet, "/v2/app/tags/list", nil)
+	req.SetBasicAuth("alice", "s3cr3t")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusUnauthorized {
+		t.Fatalf("GET /v2/app/tags/list with auth returned 401")
+	}
+
+	// Nil Options leaves /v2/ unauthenticated.
+	openHandler, err := newHandler(ocimem.New(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	openHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v2/ without authorizer: got %d; want 200", rec.Code)
+	}
+}
+
+func TestHandlerUIRoutingAndAuth(t *testing.T) {
+	hash, err := auth.HashBcrypt("s3cr3t", bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator, err := auth.NewBasicAuthenticator("my-registry", []auth.User{
+		{Username: "alice", PasswordHash: hash},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	backend := ocimem.New()
+	ui := ociui.NewWithOptions(backend, &ociui.Options{
+		Authenticate: authenticator.VerifyCredentials,
+	})
+	handler, err := newHandler(backend, &Options{
+		Authorizer: authenticator,
+		UIHandler:  ui,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated UI root redirects to /_login instead of exposing catalog.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_login" {
+		t.Fatalf("GET / without session: code=%d location=%q; want 303 /_login", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Login page renders cleanly.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_login", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /_login: code=%d; want 200", rec.Code)
+	}
+
+	// /v2/... routes remain strictly owned by ociserver (401 Basic, never /_login).
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v2/ without auth: code=%d; want 401", rec.Code)
+	}
+
+	// Unknown /v2/... path must not fall through to ociui.
+	req := httptest.NewRequest(http.MethodGet, "/v2/does-not-exist", nil)
+	req.SetBasicAuth("alice", "s3cr3t")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /v2/does-not-exist: code=%d; want 404", rec.Code)
+	}
+
+	// Without UIHandler (UI disabled), GET / returns 404.
+	noUIHandler, err := newHandler(ocimem.New(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	noUIHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET / with UI disabled: code=%d; want 404", rec.Code)
 	}
 }
