@@ -35,9 +35,9 @@ func validateAuth(cfg *AuthConfig) error {
 	return nil
 }
 
-// Authorizer builds the configured OCI HTTP authorizer, or returns (nil, nil)
-// when authentication is not configured.
-func (cfg Config) Authorizer() (ociserver.Authorizer, error) {
+// BasicAuthenticator builds the configured BasicAuthenticator, or returns
+// (nil, nil) when authentication is not configured.
+func (cfg Config) BasicAuthenticator() (*auth.BasicAuthenticator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -61,6 +61,16 @@ func (cfg Config) Authorizer() (ociserver.Authorizer, error) {
 	authenticator, err := auth.NewBasicAuthenticator(cfg.Auth.Realm, users)
 	if err != nil {
 		return nil, fmt.Errorf("auth.basic: %w", err)
+	}
+	return authenticator, nil
+}
+
+// Authorizer builds the configured OCI HTTP authorizer, or returns (nil, nil)
+// when authentication is not configured.
+func (cfg Config) Authorizer() (ociserver.Authorizer, error) {
+	authenticator, err := cfg.BasicAuthenticator()
+	if err != nil || authenticator == nil {
+		return nil, err
 	}
 	return authenticator, nil
 }

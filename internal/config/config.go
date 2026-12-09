@@ -17,6 +17,7 @@ import (
 type Config struct {
 	Version   int         `yaml:"version"`
 	Auth      *AuthConfig `yaml:"auth"`
+	UI        *UIConfig   `yaml:"ui"`
 	Upstreams []Upstream  `yaml:"upstreams"`
 }
 
@@ -91,6 +92,11 @@ func (cfg Config) Validate() error {
 	if cfg.Auth != nil {
 		if err := validateAuth(cfg.Auth); err != nil {
 			return err
+		}
+	}
+	if cfg.UI != nil {
+		if err := cfg.UI.Validate(); err != nil {
+			return fmt.Errorf("ui: %w", err)
 		}
 	}
 	names := make(map[string]bool)

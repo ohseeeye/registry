@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"unicode"
 
+	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ociserver"
 	"github.com/ohseeeye/oci/pkg/ociauth"
 	"golang.org/x/crypto/bcrypt"
@@ -114,6 +115,21 @@ func NewBasicAuthenticator(realm string, users []User) (*BasicAuthenticator, err
 	}, nil
 }
 
+// VerifyCredentials validates username and password against the configured user
+// set. It returns nil on success and oci.ErrUnauthorized on failure, and can be
+// passed directly to ociui.Options.Authenticate.
+func (a *BasicAuthenticator) VerifyCredentials(_ context.Context, username, password string) error {
+	verifier, exists := a.users[username]
+	if !exists {
+		_ = a.dummy.Verify(password)
+		return oci.ErrUnauthorized
+	}
+	if !verifier.Verify(password) {
+		return oci.ErrUnauthorized
+	}
+	return nil
+}
+
 // Authorize implements ociserver.Authorizer, verifying HTTP Basic credentials
 // and attaching the authenticated Principal to the request context on success.
 func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, _, _ string, next http.Handler) {
@@ -122,13 +138,7 @@ func (a *BasicAuthenticator) Authorize(w http.ResponseWriter, r *http.Request, _
 		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
 		return
 	}
-	verifier, exists := a.users[creds.Username]
-	if !exists {
-		_ = a.dummy.Verify(creds.Password)
-		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
-		return
-	}
-	if !verifier.Verify(creds.Password) {
+	if err := a.VerifyCredentials(r.Context(), creds.Username, creds.Password); err != nil {
 		ociserver.UnauthorizedError(a.challenge).ServeHTTP(w, r)
 		return
 	}
