@@ -11,6 +11,7 @@ import (
 
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocimem"
+	"github.com/ohseeeye/oci/ociui"
 	"github.com/ohseeeye/registry/internal/config"
 	"github.com/ohseeeye/registry/internal/server"
 )
@@ -26,8 +27,20 @@ func run() error {
 	addr := flag.String("listen", "127.0.0.1:5000", "HTTP listen address")
 	configFile := flag.String("config", "", "optional YAML configuration file")
 	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "time to let active requests finish")
+	uiEnabledFlag := flag.Bool("ui", true, "serve the embedded ociui web interface alongside /v2")
+	uiManageFlag := flag.Bool("ui-allow-manage", true, "enable tag/manifest management actions in the web UI")
 	flag.Parse()
+	visited := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	if err := server.ValidateTimeout(*timeout); err != nil {
+		return err
+	}
 	cfg, err := config.Load(*configFile)
+	if err != nil {
+		return err
+	}
+	uiEnabled, uiAllowManage, uiSessionTTL, err := cfg.UI.Resolve(*uiEnabledFlag, visited["ui"], *uiManageFlag, visited["ui-allow-manage"])
 	if err != nil {
 		return err
 	}
@@ -37,7 +50,18 @@ func run() error {
 	if err != nil {
 		return err
 	}
+
+	var opts *server.Options
+	if uiEnabled {
+		opts = &server.Options{
+			UIHandler: ociui.NewWithOptions(registry, &ociui.Options{
+				AllowManage: uiAllowManage,
+				SessionTTL:  uiSessionTTL,
+			}),
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return server.Run(ctx, *addr, registry, *timeout)
+	return server.RunWithOptions(ctx, *addr, registry, *timeout, opts)
 }

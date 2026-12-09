@@ -7,3 +7,5 @@
 !sqlite/**
 !mem/
 !mem/**
+!tailscale/
+!tailscale/**

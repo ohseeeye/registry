@@ -4,14 +4,18 @@ Runnable OCI registries assembled from
 [`ohseeeye/oci`](https://github.com/ohseeeye/oci). Each configuration has its own
 directory, `main.go`, and Dockerfile; HTTP lifecycle code lives in `internal/server`.
 
-| Directory | Storage | Lifetime |
-| --- | --- | --- |
-| `sqlite/` | `ocisqlite`: SQLite metadata and files for content | Persists in the data directory |
-| `mem/` | `ocimem`: everything in memory | Lost when the process exits |
+| Directory | Storage | Network / Auth | Lifetime |
+| --- | --- | --- | --- |
+| `sqlite/` | `ocisqlite`: SQLite metadata and files for content | Local HTTP listener | Persists in the data directory |
+| `mem/` | `ocimem`: everything in memory | Local HTTP listener | Lost when the process exits |
+| `tailscale/` | `ocisqlite`: SQLite metadata and files for content | Tailscale `tsnet` only (HTTPS + `WhoIs`/ACL grants) | Persists in the data directory |
 
-Both serve plain HTTP without authentication. Local binaries bind to loopback
-by default. Put a TLS and authentication proxy in front when exposing a registry
-beyond local development.
+`sqlite/` and `mem/` serve plain HTTP without authentication and bind to loopback
+by default; put a TLS and authentication proxy in front when exposing them beyond
+local development. `tailscale/` joins a Tailscale tailnet directly via `tsnet`,
+binds no host TCP ports, serves HTTPS with automatic Tailscale certificates by
+default, and authenticates callers with Tailscale `WhoIs` (with optional
+Tailscale ACL capability enforcement).
 
 ## Run locally
 
@@ -51,6 +55,7 @@ Build with the repository root as the context:
 ```sh
 docker build -f sqlite/Dockerfile -t ohseeeye/registry:dev-sqlite .
 docker build -f mem/Dockerfile -t ohseeeye/registry:dev-mem .
+docker build -f tailscale/Dockerfile -t ohseeeye/registry:dev-tailscale .
 
 docker volume create registry-data
 docker run --rm --name registry --stop-timeout 35 \
@@ -59,13 +64,115 @@ docker run --rm --name registry --stop-timeout 35 \
 # Or, instead of SQLite:
 docker run --rm --name registry --stop-timeout 35 \
   -p 127.0.0.1:5000:5000 ohseeeye/registry:dev-mem
+# Or, Tailscale-only (no host port exposure needed):
+docker run --rm --name registry --stop-timeout 35 \
+  -v registry-data:/data \
+  -e TS_AUTHKEY="$TS_AUTHKEY" \
+  ohseeeye/registry:dev-tailscale
 ```
 
-Images contain a static binary, run as UID/GID `65532:65532`, and listen on
-`0.0.0.0:5000`. Named volumes inherit the image's writable `/data` permissions;
+Images contain a static binary and run as UID/GID `65532:65532`. `sqlite` and
+`mem` listen on `0.0.0.0:5000`; `tailscale` listens only on the tailnet (default
+HTTPS on `:443`). Named volumes inherit the image's writable `/data` permissions;
 bind mounts must be writable by that UID. To override flags, pass the full flag
-set after the image, including `-listen 0.0.0.0:5000` and `-data /data` for SQLite.
-Docker's stop timeout should exceed `-shutdown-timeout` so it can finish draining.
+set after the image, including `-listen 0.0.0.0:5000` and `-data /data` for SQLite
+(or `-data /data` for Tailscale). Docker's stop timeout should exceed
+`-shutdown-timeout` so it can finish draining.
+
+## Tailscale-only (`tsnet`) build
+
+The `tailscale/` build (`ohseeeye/registry:tailscale`) embeds a `tsnet.Server`
+backed by SQLite (`ocisqlite`) and supports the same optional pull-through cache
+configuration as `sqlite/`. It never binds a host TCP port.
+
+```sh
+go run ./tailscale -data ./data -hostname registry
+```
+
+### Registration and state
+
+Auth key precedence is:
+
+1. `-ts-authkey-file` CLI flag
+2. `tailscale.auth_key_file` in YAML (relative paths resolve beside the YAML file)
+3. `TS_AUTHKEY` environment variable
+4. Interactive login (when no auth key is provided and `-ts-state-dir` is not yet registered, `tsnet` logs an authorization URL to approve the node in the Tailscale admin console)
+
+`tsnet` state is stored in `-ts-state-dir` (default `<data>/tsnet`) so restarts
+reuse the same tailnet node identity and HTTPS certificates without re-registering.
+Optional `-ts-control-url` (for example Headscale) and `-ts-ephemeral` flags are
+also supported. Explicit CLI flags override YAML `tailscale:` fields, which
+override defaults.
+
+### HTTPS vs. plain HTTP
+
+By default (`-tls=true`), the registry serves HTTPS on `:443` via
+`tsnet.Server.ListenTLS` using Tailscale MagicDNS and automatic HTTPS
+certificates, so `docker pull` and `docker push` work directly against
+`<hostname>.<tailnet>.ts.net` without `insecure-registries`.
+
+For tailnets without HTTPS certificates enabled, pass `-tls=false` (or
+`tailscale.tls: false` in YAML), which switches the default listen address to
+`:80` (overridable via `-listen` or `tailscale.listen`).
+
+### Tailscale `WhoIs` and ACL capability grants
+
+Every `/v2` request is authenticated via `LocalClient.WhoIs` and fails closed
+with HTTP `403 DENIED` if `WhoIs` fails.
+
+- **Default open tailnet mode** (`enforce_capabilities: false`): any peer
+  reachable on the tailnet is allowed.
+- **Opt-in capability enforcement** (`-ts-enforce-capabilities` or
+  `tailscale.enforce_capabilities: true`): fail-closed per-request authorization
+  against the Tailscale ACL app capability configured by `-ts-capability` /
+  `tailscale.capability` (default `ohseeeye.dev/cap/registry`).
+
+An example configuration with Tailscale ACL grants is in
+[`examples/tailscale.yaml`](examples/tailscale.yaml):
+
+```json
+{
+  "grants": [
+    {
+      "src": ["group:eng"],
+      "dst": ["tag:registry"],
+      "app": {
+        "ohseeeye.dev/cap/registry": [
+          {
+            "repos": ["team/**", "library/**"],
+            "actions": ["pull", "push"]
+          }
+        ]
+      }
+    },
+    {
+      "src": ["group:admins"],
+      "dst": ["tag:registry"],
+      "app": {
+        "ohseeeye.dev/cap/registry": [
+          { "role": "admin" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Each rule supports:
+
+- `role`: `"reader"` (`pull`, `catalog`), `"writer"` (`pull`, `push`, `catalog`),
+  or `"admin"` (`pull`, `push`, `delete`, `catalog`).
+- `actions`: subset of `["pull", "push", "delete", "catalog"]`. When both `role`
+  and `actions` are specified, their actions are unioned.
+- `repos`: repository globs using the same syntax as pull-through `match`
+  patterns (`path.Match`, `**`, trailing `/**`). Omitting `repos` defaults to
+  `["**"]`; an explicit empty array (`"repos": []`) matches no repositories.
+
+Cross-repo blob mounts (`POST /v2/<to>/blobs/uploads/?mount=...&from=<from>`)
+require `push` on `<to>` and `pull` on `<from>`. `GET /v2/_catalog` requires
+`catalog` and filters the returned repositories to those the peer may `pull`.
+Multiple rules are OR'd; invalid or unrecognized rules are logged and ignored
+rather than granting access.
 
 ## Optional pull-through cache configuration
 
@@ -147,9 +254,33 @@ docker run --rm --name registry --stop-timeout 35 \
 ```
 
 Images include system CA certificates and writable `/tmp` space for the cache's
-temporary blob downloads. The cache implementation is `ocimiddleware.Cache`.
-Its merge revision `b9b865f9ccf1` is pinned as a Go pseudo-version because the
-newest published core tag, `v0.0.8`, does not contain it. SQLite uses `v0.0.3`.
+temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
+`github.com/ohseeeye/oci` (`v0.2.4`, with `ocisqlite` `v0.2.0` and `ociui` `v0.0.1`).
+
+## Embedded web UI (`ociui`)
+
+All three binaries (`sqlite`, `mem`, and `tailscale`) serve the embedded
+[`ociui`](https://github.com/ohseeeye/oci/tree/main/ociui) web browser alongside
+the `/v2` OCI API by default, with tag/manifest management actions (delete
+tag/manifest, retag) enabled out of the box. Requests to `/v2` and `/v2/...`
+always route exclusively to `ociserver`; all other paths are served by `ociui`.
+
+Lock down management actions (read-only UI) or disable the UI altogether with
+CLI flags (`-ui-allow-manage=false`, `-ui=false`) or in `registry.yaml` (CLI
+flags override YAML):
+
+```yaml
+version: 1
+ui:
+  enabled: true       # default: true; set false to serve only /v2
+  allow_manage: true  # default: true; set false for read-only browsing
+```
+
+In the `tailscale` build, UI requests are automatically authenticated via
+Tailscale `WhoIs`. When `enforce_capabilities: true`, peers without capability
+grants receive `403 Forbidden` on the UI, the UI catalog is filtered to
+repositories the peer may `pull`, and optional management actions respect the
+peer's `push` and `delete` grants.
 
 ## Versions and image tags
 
@@ -160,17 +291,17 @@ when shipping changes to any configuration or shared code.
 
 | Git release tag | Image tags |
 | --- | --- |
-| `v0.1.0` | `0.1.0-sqlite`, `0.1.0-mem` |
-| `v0.1.1` | `0.1.1-sqlite`, `0.1.1-mem` |
+| `v0.1.0` | `0.1.0-sqlite`, `0.1.0-mem`, `0.1.0-tailscale` |
+| `v0.1.1` | `0.1.1-sqlite`, `0.1.1-mem`, `0.1.1-tailscale` |
 
-`sqlite` and `mem` are moving aliases updated on every release. There is no bare
-`latest` tag, so users always select a storage configuration. Treat versioned
+`sqlite`, `mem`, and `tailscale` are moving aliases updated on every release. There is no bare
+`latest` tag, so users always select a configuration. Treat versioned
 tags as immutable; use a versioned tag or digest for deployments. Publish
 releases in increasing version order so moving aliases keep pointing forward.
 Additional configurations can use another suffix in the same image repository.
 
-`.github/workflows/images.yml` tests and builds both Linux amd64/arm64 images on
-pull requests and pushes to `main`. Separate Tests and Lint checks run race-enabled
+`.github/workflows/images.yml` tests and builds Linux amd64/arm64 images for all
+configurations on pull requests and pushes to `main`. Separate Tests and Lint checks run race-enabled
 Go tests, `gofmt` checks, and `go vet`; image builds wait for both checks to pass.
 It publishes only on a stable `vX.Y.Z` tag,
 to `docker.io/ohseeeye/registry`. Configure these GitHub Actions repository secrets:
