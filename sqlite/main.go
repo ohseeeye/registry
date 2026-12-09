@@ -31,7 +31,7 @@ func run() error {
 	configFile := flag.String("config", "", "optional YAML configuration file")
 	timeout := flag.Duration("shutdown-timeout", 30*time.Second, "time to let active requests finish")
 	uiEnabledFlag := flag.Bool("ui", true, "serve the embedded ociui web interface alongside /v2")
-	uiManageFlag := flag.Bool("ui-allow-manage", false, "enable opt-in tag/manifest management actions in the web UI")
+	uiManageFlag := flag.Bool("ui-allow-manage", true, "enable tag/manifest management actions in the web UI")
 	flag.Parse()
 	visited := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) { visited[f.Name] = true })

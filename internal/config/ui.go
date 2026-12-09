@@ -11,9 +11,9 @@ type UIConfig struct {
 	// Enabled controls whether the web UI is served alongside /v2.
 	// Nil defaults to true.
 	Enabled *bool `yaml:"enabled"`
-	// AllowManage enables opt-in delete/retag UI actions under /_manage.
-	// Defaults to false (read-only).
-	AllowManage bool `yaml:"allow_manage"`
+	// AllowManage enables tag/manifest management actions under /_manage.
+	// Nil defaults to true; set false for read-only browsing.
+	AllowManage *bool `yaml:"allow_manage"`
 	// SessionTTL sets the browser login session lifetime when UI login is enabled
 	// (Go duration string such as "24h"). Empty uses ociui's default (24h).
 	SessionTTL string `yaml:"session_ttl"`
@@ -25,6 +25,14 @@ func (u *UIConfig) IsEnabled() bool {
 		return true
 	}
 	return *u.Enabled
+}
+
+// IsAllowManage reports whether UI management actions are enabled (default true).
+func (u *UIConfig) IsAllowManage() bool {
+	if u == nil || u.AllowManage == nil {
+		return true
+	}
+	return *u.AllowManage
 }
 
 // ParsedSessionTTL returns the parsed session TTL duration, or 0 when unset.
@@ -54,9 +62,7 @@ func (u *UIConfig) Validate() error {
 // Resolve merges explicit CLI overrides onto YAML/default UI settings.
 func (u *UIConfig) Resolve(enabledFlag, enabledSet, allowManageFlag, allowManageSet bool) (enabled, allowManage bool, sessionTTL time.Duration, err error) {
 	enabled = u.IsEnabled()
-	if u != nil {
-		allowManage = u.AllowManage
-	}
+	allowManage = u.IsAllowManage()
 	if enabledSet {
 		enabled = enabledFlag
 	}
