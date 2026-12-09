@@ -1,10 +1,10 @@
 # Optional: omit -config entirely for an empty, writable local registry.
 version: 1
 
-# Optional web UI (ociui) served alongside /v2. Enabled in read-only mode by default.
+# Optional web UI (ociui) served alongside /v2. Enabled with management actions by default.
 # ui:
 #   enabled: true
-#   allow_manage: false
+#   allow_manage: true
 #   session_ttl: 24h
 
 # Optional HTTP Basic authentication on all /v2 OCI routes.

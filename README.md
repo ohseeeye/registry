@@ -155,20 +155,21 @@ temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
 ## Embedded web UI (`ociui`)
 
 Both `sqlite` and `mem` serve the embedded [`ociui`](https://github.com/ohseeeye/oci/tree/main/ociui)
-web browser alongside the `/v2` OCI API by default (in read-only mode). Requests
-to `/v2` and `/v2/...` always route exclusively to `ociserver`; all other paths
-are served by `ociui`.
+web browser alongside the `/v2` OCI API by default, with tag/manifest management
+actions (delete tag/manifest, retag) enabled out of the box. Requests to `/v2`
+and `/v2/...` always route exclusively to `ociserver`; all other paths are
+served by `ociui`.
 
-Disable the UI or enable opt-in management actions (delete tag/manifest, retag)
-with CLI flags (`-ui=false`, `-ui-allow-manage`) or in `registry.yaml` (CLI
+Lock down management actions (read-only UI) or disable the UI altogether with
+CLI flags (`-ui-allow-manage=false`, `-ui=false`) or in `registry.yaml` (CLI
 flags override YAML):
 
 ```yaml
 version: 1
 ui:
-  enabled: true        # default: true; set false to serve only /v2
-  allow_manage: false  # default: false (read-only browsing)
-  session_ttl: 24h     # optional browser login session lifetime when auth is configured
+  enabled: true       # default: true; set false to serve only /v2
+  allow_manage: true  # default: true; set false for read-only browsing
+  session_ttl: 24h    # optional browser login session lifetime when auth is configured
 ```
 
 When `auth` is configured, the web UI automatically requires sign-in at `/_login`
