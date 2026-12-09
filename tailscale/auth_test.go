@@ -19,6 +19,7 @@ import (
 	"github.com/ohseeeye/oci/ocimem"
 	"github.com/ohseeeye/oci/ocimiddleware"
 	"github.com/ohseeeye/oci/ociserver"
+	"github.com/ohseeeye/oci/ociui"
 	"github.com/ohseeeye/registry/internal/config"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
@@ -476,5 +477,76 @@ func TestOCIServerIntegration(t *testing.T) {
 	// Admin can delete manifest
 	if rec := doReq("100.64.0.1:1000", http.MethodDelete, "/v2/team/app/manifests/"+manifestDigest, nil, ""); rec.Code != http.StatusAccepted {
 		t.Fatalf("admin delete manifest status = %d; want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTailscaleUICapabilityEnforcement(t *testing.T) {
+	capKey := config.DefaultTailscaleCapability
+
+	peers := map[string]*apitype.WhoIsResponse{
+		"100.64.0.1:1000": peerWhoIs("admin@example.com", "admin-box", capKey, `{"role":"admin"}`),
+		"100.64.0.3:1000": peerWhoIs("reader@example.com", "reader-box", capKey, `{"repos":["team/**"],"role":"reader"}`),
+		"100.64.0.4:1000": peerWhoIs("outsider@example.com", "other-box", ""),
+	}
+
+	client := mockWhoIsClient{fn: func(_ context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
+		who, ok := peers[remoteAddr]
+		if !ok {
+			return nil, errors.New("unknown peer")
+		}
+		return who, nil
+	}}
+
+	auth, err := NewAuthorizer(client, capKey, true, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mem := ocimem.New()
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`)
+	for _, repo := range []string{"team/app", "other/secret"} {
+		if _, err := mem.PushManifest(context.Background(), repo, manifest, oci.MediaTypeImageIndex, &oci.PushManifestParameters{Tags: []string{"v1"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	secured := auth.Wrap(mem)
+	uiHandler := auth.WrapUI(ociui.New(secured))
+
+	doUI := func(peerAddr, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = peerAddr
+		rec := httptest.NewRecorder()
+		uiHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Outsider and unknown peer are denied on UI routes.
+	if rec := doUI("100.64.0.4:1000", "/"); rec.Code != http.StatusForbidden {
+		t.Fatalf("outsider GET /: status = %d; want 403", rec.Code)
+	}
+	if rec := doUI("192.0.2.1:9999", "/"); rec.Code != http.StatusForbidden {
+		t.Fatalf("unknown peer GET /: status = %d; want 403", rec.Code)
+	}
+
+	// Reader sees only team/app in the UI catalog, never other/secret.
+	rec := doUI("100.64.0.3:1000", "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reader GET /: status = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "team/app") {
+		t.Fatalf("reader catalog missing team/app")
+	}
+	if strings.Contains(rec.Body.String(), "other/secret") {
+		t.Fatalf("reader catalog leaked other/secret")
+	}
+
+	// Admin sees both repositories in the UI catalog.
+	rec = doUI("100.64.0.1:1000", "/")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin GET /: status = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "team/app") || !strings.Contains(rec.Body.String(), "other/secret") {
+		t.Fatalf("admin catalog missing expected repositories")
 	}
 }

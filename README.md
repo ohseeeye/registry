@@ -255,7 +255,31 @@ docker run --rm --name registry --stop-timeout 35 \
 
 Images include system CA certificates and writable `/tmp` space for the cache's
 temporary blob downloads. The cache implementation is `ocimiddleware.Cache` from
-`github.com/ohseeeye/oci` (`v0.2.3`, with `ocisqlite` `v0.2.0`).
+`github.com/ohseeeye/oci` (`v0.2.4`, with `ocisqlite` `v0.2.0` and `ociui` `v0.0.1`).
+
+## Embedded web UI (`ociui`)
+
+All three binaries (`sqlite`, `mem`, and `tailscale`) serve the embedded
+[`ociui`](https://github.com/ohseeeye/oci/tree/main/ociui) web browser alongside
+the `/v2` OCI API by default (in read-only mode). Requests to `/v2` and `/v2/...`
+always route exclusively to `ociserver`; all other paths are served by `ociui`.
+
+Disable the UI or enable opt-in management actions (delete tag/manifest, retag)
+with CLI flags (`-ui=false`, `-ui-allow-manage`) or in `registry.yaml` (CLI
+flags override YAML):
+
+```yaml
+version: 1
+ui:
+  enabled: true        # default: true; set false to serve only /v2
+  allow_manage: false  # default: false (read-only browsing)
+```
+
+In the `tailscale` build, UI requests are automatically authenticated via
+Tailscale `WhoIs`. When `enforce_capabilities: true`, peers without capability
+grants receive `403 Forbidden` on the UI, the UI catalog is filtered to
+repositories the peer may `pull`, and optional management actions respect the
+peer's `push` and `delete` grants.
 
 ## Versions and image tags
 

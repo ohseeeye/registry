@@ -2,6 +2,11 @@
 # All fields under tailscale are optional and can also be overridden via CLI flags.
 version: 1
 
+# Optional web UI (ociui) served alongside /v2. Enabled in read-only mode by default.
+# ui:
+#   enabled: true
+#   allow_manage: false
+
 tailscale:
   # Tailscale node hostname on your tailnet (default: registry).
   hostname: registry

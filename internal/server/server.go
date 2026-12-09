@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ohseeeye/oci"
@@ -19,6 +20,10 @@ type Options struct {
 	// Authorizer, when non-nil, supplies HTTP authentication and authorization
 	// for built-in /v2 OCI routes via ociserver.WithAuthorizer.
 	Authorizer ociserver.Authorizer
+
+	// UIHandler, when non-nil, serves non-/v2 HTTP requests (for example ociui).
+	// Requests to /v2 and /v2/... always route exclusively to ociserver.
+	UIHandler http.Handler
 }
 
 func ValidateTimeout(timeout time.Duration) error {
@@ -32,7 +37,21 @@ func newHandler(backend oci.Registry, opts *Options) (http.Handler, error) {
 	if opts != nil && opts.Authorizer != nil {
 		backend = ociserver.WithAuthorizer(backend, opts.Authorizer)
 	}
-	return ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
+	ociHandler, err := ociserver.New(backend, &ociserver.ServerConfig{Logger: slog.Default()})
+	if err != nil {
+		return nil, err
+	}
+	if opts == nil || opts.UIHandler == nil {
+		return ociHandler, nil
+	}
+	uiHandler := opts.UIHandler
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2" || strings.HasPrefix(r.URL.Path, "/v2/") {
+			ociHandler.ServeHTTP(w, r)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	}), nil
 }
 
 // Run serves the OCI API until ctx is canceled or the listener fails. A nil

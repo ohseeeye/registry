@@ -19,6 +19,7 @@ const DefaultTailscaleCapability = "ohseeeye.dev/cap/registry"
 
 type Config struct {
 	Version   int              `yaml:"version"`
+	UI        *UIConfig        `yaml:"ui"`
 	Upstreams []Upstream       `yaml:"upstreams"`
 	Tailscale *TailscaleConfig `yaml:"tailscale"`
 }
@@ -109,6 +110,11 @@ func (cfg Config) Validate() error {
 			if err := ValidateRepositoryPattern(pattern); err != nil {
 				return fmt.Errorf("%s: invalid repository glob %q: %w", label, pattern, err)
 			}
+		}
+	}
+	if cfg.UI != nil {
+		if err := cfg.UI.Validate(); err != nil {
+			return fmt.Errorf("ui: %w", err)
 		}
 	}
 	if cfg.Tailscale != nil {

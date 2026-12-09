@@ -32,6 +32,8 @@ type cliFlags struct {
 	listen              string
 	capability          string
 	enforceCapabilities bool
+	uiEnabled           bool
+	uiAllowManage       bool
 }
 
 type tailscaleSettings struct {
@@ -60,6 +62,8 @@ func parseFlags(fs *flag.FlagSet, args []string) (cliFlags, map[string]bool, err
 	fs.StringVar(&f.listen, "listen", "", "tailnet listen address (default :443 with -tls, :80 without)")
 	fs.StringVar(&f.capability, "ts-capability", config.DefaultTailscaleCapability, "Tailscale peer capability name for ACL grants")
 	fs.BoolVar(&f.enforceCapabilities, "ts-enforce-capabilities", false, "require matching Tailscale ACL capability grants for all requests")
+	fs.BoolVar(&f.uiEnabled, "ui", true, "serve the embedded ociui web interface alongside /v2")
+	fs.BoolVar(&f.uiAllowManage, "ui-allow-manage", false, "enable opt-in tag/manifest management actions in the web UI")
 
 	if err := fs.Parse(args); err != nil {
 		return cliFlags{}, nil, err

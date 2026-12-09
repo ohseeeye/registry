@@ -15,6 +15,7 @@ import (
 
 	"github.com/ohseeeye/oci"
 	"github.com/ohseeeye/oci/ocisqlite"
+	"github.com/ohseeeye/oci/ociui"
 	"github.com/ohseeeye/registry/internal/config"
 	"github.com/ohseeeye/registry/internal/server"
 	"tailscale.com/tsnet"
@@ -40,6 +41,10 @@ func run() error {
 		return err
 	}
 	settings, err := resolveSettings(flags, visited, cfg.Tailscale, os.Getenv)
+	if err != nil {
+		return err
+	}
+	uiEnabled, uiAllowManage, _, err := cfg.UI.Resolve(flags.uiEnabled, visited["ui"], flags.uiAllowManage, visited["ui-allow-manage"])
 	if err != nil {
 		return err
 	}
@@ -145,7 +150,16 @@ func run() error {
 		return errors.Join(fmt.Errorf("tsnet listen: %w", err), tsSrv.Close(), closeBackends())
 	}
 
-	if err := server.Serve(ctx, listener, auth.Wrap(registry), flags.shutdownTimeout, nil); err != nil {
+	secured := auth.Wrap(registry)
+	var srvOpts *server.Options
+	if uiEnabled {
+		uiHandler := ociui.NewWithOptions(secured, &ociui.Options{
+			AllowManage: uiAllowManage,
+		})
+		srvOpts = &server.Options{UIHandler: auth.WrapUI(uiHandler)}
+	}
+
+	if err := server.Serve(ctx, listener, secured, flags.shutdownTimeout, srvOpts); err != nil {
 		// main exits on failure. Do not close SQLite pools underneath handlers
 		// still unwinding after a forced shutdown.
 		return errors.Join(err, tsSrv.Close())

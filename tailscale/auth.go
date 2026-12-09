@@ -252,6 +252,41 @@ func (a *Authorizer) Wrap(backend oci.Registry) oci.Registry {
 	return ociserver.WithAuthorizer(backend, a)
 }
 
+// WrapUI wraps an HTTP UI handler (such as ociui) with Tailscale WhoIs
+// authentication and, when EnforceCapabilities is enabled, attaches the peer's
+// parsed capability rules to the request context so underlying registry calls
+// (catalog filtering, browsing, and optional management actions) are enforced
+// by ocimiddleware.AccessCheckerContext.
+func (a *Authorizer) WrapUI(ui http.Handler) http.Handler {
+	if ui == nil {
+		return nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		who, err := a.client.WhoIs(r.Context(), r.RemoteAddr)
+		if err != nil || who == nil {
+			a.logger.WarnContext(r.Context(), "tailscale ui whois failed", "remote_addr", r.RemoteAddr, "error", err)
+			http.Error(w, "access denied", http.StatusForbidden)
+			return
+		}
+
+		peer := peerIdentityFromWhoIs(who)
+		ctx := WithPeerIdentity(r.Context(), peer)
+
+		if a.enforceCapabilities {
+			rules := a.parseRules(ctx, peer, who.CapMap[a.capKey])
+			if !rulesPermit(rules, actionDiscover, "") {
+				a.logger.WarnContext(ctx, "tailscale ui request denied: insufficient capability",
+					"peer", peer.LoginName, "node", peer.NodeName, "method", r.Method, "path", r.URL.Path, "capability", string(a.capKey))
+				http.Error(w, "access denied", http.StatusForbidden)
+				return
+			}
+			ctx = context.WithValue(ctx, rulesContextKey{}, rules)
+		}
+
+		ui.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 // Authorize implements ociserver.Authorizer, authenticating incoming requests
 // via Tailscale WhoIs, attaching PeerIdentity (and parsed capability rules when
 // enforcement is enabled) to the request context, and gating /v2/ discovery.
